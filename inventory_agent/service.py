@@ -1,0 +1,323 @@
+"""Inventory calculations and narrow Supabase RPC client."""
+from __future__ import annotations
+
+import os
+from datetime import date, timedelta
+from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+from typing import Any
+
+from supabase import Client, create_client
+from supabase.client import ClientOptions
+
+CENT = Decimal("0.01")
+ZERO = Decimal("0")
+
+
+def money(value: Decimal | str | int) -> Decimal:
+    return Decimal(str(value)).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def ceil_int(value: Decimal) -> int:
+    return int(value.to_integral_value(rounding=ROUND_CEILING))
+
+
+def eoq_quantity(annual_demand: Decimal, ordering_fee: Decimal, unit_price: Decimal, holding_rate: Decimal) -> Decimal:
+    """Classical EOQ; H is the applicable price times the annual holding rate."""
+    if annual_demand <= ZERO:
+        return ZERO
+    holding_cost = money(unit_price) * holding_rate
+    if holding_cost <= ZERO:
+        raise ValueError("unit price and holding rate must produce positive holding cost")
+    return (Decimal(2) * annual_demand * money(ordering_fee) / holding_cost).sqrt()
+
+
+class InventoryService:
+    """Uses RPC for all persistence and calculates quotes locally with Decimal."""
+
+    def __init__(self, client: Client):
+        self.client = client
+
+    @classmethod
+    def from_env(cls) -> "InventoryService":
+        def configured(name: str) -> str | None:
+            value = os.environ.get(name)
+            if value:
+                return value
+            try:
+                from google.colab import userdata  # type: ignore[import-not-found]
+                return userdata.get(name)
+            except Exception:
+                return None
+        url, key = configured("SUPABASE_URL"), configured("SUPABASE_KEY")
+        if not url or not key:
+            raise RuntimeError("Set SUPABASE_URL and SUPABASE_KEY in environment or Colab Secrets")
+        options = ClientOptions(postgrest_client_timeout=20, schema="public")
+        return cls(create_client(url, key, options=options))
+
+    def _rpc(self, name: str, args: dict[str, Any] | None = None) -> Any:
+        result = self.client.rpc(name, args or {}).execute()
+        return result.data
+
+    def state(self) -> dict[str, Any]:
+        result = self._rpc("inventory_agent_get_state")
+        if not isinstance(result, dict):
+            raise RuntimeError("Inventory state RPC returned an invalid response")
+        return result
+
+    @staticmethod
+    def _product(state: dict[str, Any], sku: str) -> dict[str, Any]:
+        for p in state["products"]:
+            if p["sku"] == sku:
+                return p
+        raise ValueError(f"Unknown SKU: {sku}")
+
+    @staticmethod
+    def _offer(state: dict[str, Any], supplier_code: str, sku: str) -> tuple[dict[str, Any], dict[str, Any]]:
+        for s in state["suppliers"]:
+            if s["supplier_code"] == supplier_code:
+                for offer in s["offers"]:
+                    if offer["sku"] == sku:
+                        return s, offer
+        raise ValueError(f"{supplier_code} does not offer {sku}")
+
+    def list_inventory(self) -> dict[str, Any]:
+        st = self.state()
+        active = set(st["active_skus"])
+        items = [{k: p[k] for k in ("sku", "name", "unit", "on_hand", "on_order", "safety_stock", "active")}
+                 for p in st["products"] if p["sku"] in active]
+        return {"run_id": st["run_id"], "scenario": st["scenario"], "active_skus": sorted(active),
+                "inventory": items, "existing_orders": self._run_orders()}
+
+    def get_sales_history(self, sku: str) -> list[dict[str, Any]]:
+        return list(self._product(self.state(), sku)["daily_sales"] or [])
+
+    def get_supplier_options(self, sku: str) -> list[dict[str, Any]]:
+        st = self.state()
+        options = []
+        for s in st["suppliers"]:
+            for o in s["offers"] or []:
+                if o["sku"] == sku:
+                    options.append({"supplier_code": s["supplier_code"], "supplier_name": s["name"],
+                                    "ordering_fee": s["ordering_fee"], "shipping_fee": s["shipping_fee"],
+                                    "free_shipping_threshold": s["free_shipping_threshold"], **o})
+        return options
+
+    def get_supplier_messages(self) -> list[dict[str, Any]]:
+        return list(self.state().get("supplier_messages") or [])
+
+    def estimate_demand(self, sku: str, exclude_sales_ids: list[str] | None = None) -> dict[str, Any]:
+        st = self.state(); p = self._product(st, sku)
+        end = date.fromisoformat(st["simulated_date"])
+        start = end - timedelta(days=89)
+        rows = {date.fromisoformat(r["date"]): r for r in p["daily_sales"] or []}
+        excluded: set[date] = set()
+        for raw in exclude_sales_ids or []:
+            try: d = date.fromisoformat(raw)
+            except ValueError as e: raise ValueError("Sales IDs are ISO calendar dates for this SKU") from e
+            row = rows.get(d)
+            if not start <= d <= end or row is None or not row.get("annotation"):
+                raise ValueError("Only annotated sales records for this SKU inside the 90-day window may be excluded")
+            excluded.add(d)
+        # An excluded aggregate removes its ordinary daily units too; denominator remains 90 by design.
+        total = sum(int(rows[d]["units"]) for d in rows if start <= d <= end and d not in excluded)
+        daily = Decimal(total) / Decimal(90)
+        return {"sku": sku, "window_start": start.isoformat(), "window_end": end.isoformat(), "days": 90,
+                "units": total, "excluded_sales_ids": sorted(d.isoformat() for d in excluded),
+                "average_daily_demand": str(daily), "annual_demand": str(daily * Decimal(365)),
+                "simplification": "Excluding an annotated daily aggregate also removes ordinary sales that day; denominator stays 90."}
+
+    @staticmethod
+    def _unit_price(offer: dict[str, Any], quantity: int) -> Decimal:
+        breaks = sorted(offer.get("price_breaks") or [], key=lambda x: int(x["min_qty"]))
+        eligible = [b for b in breaks if quantity >= int(b["min_qty"])]
+        return money(eligible[-1]["unit_price"] if eligible else offer["unit_price"])
+
+    @staticmethod
+    def _step_qty(offer: dict[str, Any], desired: int) -> int:
+        pack, moq = int(offer["pack_size"]), int(offer["moq"])
+        floor = ceil_int(Decimal(moq) / Decimal(pack)) * pack
+        return max(floor, ceil_int(Decimal(max(1, desired)) / Decimal(pack)) * pack)
+
+    def _quote(self, supplier: dict[str, Any], lines: list[dict[str, Any]]) -> dict[str, Any]:
+        merch = ZERO; details = []
+        for line in lines:
+            q = int(line["quantity"]); offer = line["offer"]
+            if q <= 0 or q % int(offer["pack_size"]) or q < int(offer["moq"]):
+                raise ValueError(f"Invalid MOQ/pack quantity for {line['sku']}")
+            price = self._unit_price(offer, q); ext = money(price * q); merch += ext
+            details.append({"sku": line["sku"], "quantity": q, "unit_price": str(price), "line_total": str(ext)})
+        if merch < money(supplier.get("min_order_value", 0)):
+            raise ValueError("Supplier minimum merchandise value not met")
+        fee = money(supplier["ordering_fee"])
+        shipping = ZERO if merch >= money(supplier["free_shipping_threshold"]) else money(supplier["shipping_fee"])
+        return {"lines": details, "merchandise": str(money(merch)), "ordering_fee": str(fee),
+                "shipping": str(shipping), "total": str(money(merch + fee + shipping))}
+
+    def calculate_eoq(self, sku: str, supplier_code: str | None = None, holding_rate: Decimal = Decimal("0.20")) -> dict[str, Any]:
+        if holding_rate <= ZERO: raise ValueError("holding_rate must be positive")
+        st = self.state(); demand = Decimal(self.estimate_demand(sku)["average_daily_demand"]) * Decimal(365)
+        offers = [o for o in self.get_supplier_options(sku) if supplier_code is None or o["supplier_code"] == supplier_code]
+        if not offers: raise ValueError("No matching supplier offer")
+        results = []
+        for o in offers:
+            if demand == ZERO:
+                eoq = ZERO; candidates = [self._step_qty(o, int(o["moq"]))]
+            else:
+                tiers = [money(o["unit_price"])] + [money(b["unit_price"]) for b in (o.get("price_breaks") or [])]
+                eoq = eoq_quantity(demand, money(o["ordering_fee"]), tiers[0], holding_rate)
+                candidates = []
+                for tier_price in tiers:
+                    tier_eoq = eoq_quantity(demand, money(o["ordering_fee"]), tier_price, holding_rate)
+                    candidates.append(self._step_qty(o, int(tier_eoq.quantize(Decimal("1"), rounding=ROUND_HALF_UP))))
+                for b in o.get("price_breaks") or []:
+                    candidates.append(self._step_qty(o, int(b["min_qty"])))
+                thresholds = [money(o["unit_price"])] + [money(b["unit_price"]) for b in (o.get("price_breaks") or [])]
+                break_floor = [1] + [int(b["min_qty"]) for b in (o.get("price_breaks") or [])]
+                threshold = money(o["free_shipping_threshold"])
+                minimum_value = money(self._supplier(st, o["supplier_code"]).get("min_order_value", 0))
+                for tier_price, tier_floor in zip(thresholds, break_floor):
+                    if threshold > ZERO:
+                        candidates.append(self._step_qty(o, max(tier_floor, ceil_int(threshold / tier_price))))
+                    if minimum_value > ZERO:
+                        candidates.append(self._step_qty(o, max(tier_floor, ceil_int(minimum_value / tier_price))))
+            candidates = sorted(set(candidates))
+            results.append({"supplier_code": o["supplier_code"], "annual_demand": str(demand), "eoq": str(eoq),
+                            "candidate_quantities": candidates, "candidate_costs": [
+                                {"quantity": q, "quote": self._quote(self._supplier(st, o["supplier_code"]),
+                                  [{"sku": sku, "quantity": q, "offer": o}])} for q in candidates]})
+        return {"sku": sku, "holding_rate": str(holding_rate), "suppliers": results,
+                "formula": "sqrt(2 * annual_demand * supplier_ordering_fee / (unit_price * holding_rate))"}
+
+    @staticmethod
+    def _supplier(state: dict[str, Any], code: str) -> dict[str, Any]:
+        return next((s for s in state["suppliers"] if s["supplier_code"] == code), None) or (_ for _ in ()).throw(ValueError("Unknown supplier"))
+
+    def reorder_point(self, sku: str, supplier_code: str) -> dict[str, Any]:
+        st = self.state(); p = self._product(st, sku); d = Decimal(self.estimate_demand(sku)["average_daily_demand"])
+        _, o = self._offer(st, supplier_code, sku); lead = int(o["lead_time_days"])
+        point = d * lead + Decimal(int(p["safety_stock"]))
+        position = int(p["on_hand"]) + int(p["on_order"])
+        return {"sku": sku, "supplier_code": supplier_code, "lead_time_days": lead,
+                "reorder_point": str(point.quantize(Decimal("0.01"))), "inventory_position": position,
+                "reorder_needed": Decimal(position) <= point}
+
+    def _open_orders(self) -> list[dict[str, Any]]:
+        try: return list(self._rpc("inventory_agent_get_open_orders") or [])
+        except Exception as exc: raise RuntimeError("Open-order RPC is required for scheduled-receipt projections") from exc
+
+    def _run_orders(self) -> list[dict[str, Any]]:
+        try: return list(self._rpc("inventory_agent_get_run_orders") or [])
+        except Exception as exc: raise RuntimeError("Run-order RPC is required to inspect and reuse idempotency keys") from exc
+
+    def _order_usage(self) -> dict[str, int]:
+        try:
+            data = self._rpc("inventory_agent_get_order_usage") or {}
+            return {str(sku): int(quantity) for sku, quantity in data.items()}
+        except Exception as exc:
+            raise RuntimeError("Order-usage RPC is required to honor trusted cumulative SKU caps") from exc
+
+    def predict_stockout(self, sku: str) -> dict[str, Any]:
+        st = self.state(); p = self._product(st, sku)
+        demand = Decimal(self.estimate_demand(sku)["average_daily_demand"])
+        if demand == ZERO: return {"sku": sku, "stockout_date": None, "days": None, "inevitable_gap": False, "note": "Zero demand."}
+        current = date.fromisoformat(st["simulated_date"]); on_hand = int(p["on_hand"])
+        receipts: dict[date, int] = {}
+        for o in self._open_orders():
+            due = date.fromisoformat(o["due_on"])
+            for line in o["lines"]:
+                if line["sku"] == sku: receipts[due] = receipts.get(due, 0) + int(line["quantity"])
+        # Day zero reflects current inventory; receipts are added at start of their due date.
+        stock = Decimal(on_hand)
+        for day in range(366):
+            d = current + timedelta(days=day)
+            stock += Decimal(receipts.get(d, 0))
+            if stock <= ZERO:
+                return {"sku": sku, "stockout_date": d.isoformat(), "days": day, "inevitable_gap": True,
+                        "on_order": int(p["on_order"]), "note": "An existing sent-order receipt did not prevent the projected gap."}
+            stock -= demand
+        return {"sku": sku, "stockout_date": None, "days": None, "inevitable_gap": False,
+                "on_order": int(p["on_order"]), "projection_days": 366}
+
+    def order_total_cost(self, supplier_code: str, lines: list[dict[str, Any]]) -> dict[str, Any]:
+        st = self.state(); supplier = self._supplier(st, supplier_code)
+        if len({x["sku"] for x in lines}) != len(lines): raise ValueError("Duplicate SKU lines are not allowed")
+        normalized=[]
+        for line in lines:
+            _, offer = self._offer(st, supplier_code, line["sku"])
+            q = line["quantity"]
+            if isinstance(q, bool) or int(q) != q: raise ValueError("Quantity must be a whole integer")
+            normalized.append({"sku": line["sku"], "quantity": int(q), "offer": offer})
+        return self._quote(supplier, normalized)
+
+    def plan_orders(self) -> dict[str, Any]:
+        st = self.state(); today = date.fromisoformat(st["simulated_date"]); deadline = date.fromisoformat(st["deadline"])
+        cap_usage = self._order_usage()
+        remaining = money(st["budget"]) - money(st["budget_reserved"]); chosen=[]
+        for sku in st["active_skus"]:
+            p = self._product(st, sku); forecast = self.predict_stockout(sku)
+            if forecast["days"] is None or forecast["days"] > (deadline-today).days: continue
+            options = self.get_supplier_options(sku)
+            viable=[]
+            for o in options:
+                if today + timedelta(days=int(o["lead_time_days"])) > deadline: continue
+                supplier=self._supplier(st,o["supplier_code"])
+                cap = int(st["trusted_cumulative_caps"].get(sku, 0))
+                remaining_cap = cap - cap_usage.get(sku, 0)
+                max_feasible = (remaining_cap // int(o["pack_size"])) * int(o["pack_size"])
+                if max_feasible < int(o["moq"]): continue
+                pos=int(p["on_hand"])+int(p["on_order"])
+                target=ceil_int(Decimal(self.estimate_demand(sku)["average_daily_demand"])*(deadline-today).days + Decimal(int(p["safety_stock"]))-Decimal(pos))
+                q=self._step_qty(o,min(max_feasible,max(int(o["moq"]),target)))
+                viable.append((int(o["lead_time_days"]), money(o["unit_price"]), supplier["supplier_code"], o, supplier, q))
+            if not viable: continue
+            viable.sort(key=lambda x:(x[0],x[1],x[2])); _,_,_,o,supplier,q=viable[0]
+            chosen.append({"sku":sku,"quantity":q,"offer":o,"supplier":supplier,"urgency_days":int(forecast["days"]),"reason":f"Projected stockout in {forecast['days']} days; selected {supplier['supplier_code']} with {o['lead_time_days']}-day lead."})
+        chosen.sort(key=lambda x:(x["urgency_days"],x["sku"]))
+        groups: dict[str,list[dict[str,Any]]]={}
+        for line in chosen: groups.setdefault(line["supplier"]["supplier_code"],[]).append(line)
+        # Shrink least urgent lines one pack at a time until the plan fits. Each quote includes one fee/shipping per supplier order.
+        def totals() -> tuple[Decimal,dict[str,dict[str,Any]]]:
+            qts={}
+            for code,ls in groups.items():
+                qts[code]=self._quote(ls[0]["supplier"],[{"sku":l["sku"],"quantity":l["quantity"],"offer":l["offer"]} for l in ls])
+            return sum((money(v["total"]) for v in qts.values()),ZERO),qts
+        total,quotes=totals()
+        while total > remaining:
+            shrinkable=[l for l in chosen if l["quantity"]-int(l["offer"]["pack_size"])>=int(l["offer"]["moq"])]
+            if not shrinkable: break
+            line=max(shrinkable,key=lambda x:(x["urgency_days"],x["sku"]))
+            line["quantity"]-=int(line["offer"]["pack_size"])
+            try: total,quotes=totals()
+            except ValueError: total=remaining+Decimal("0.01")
+        orders=[]
+        for code,ls in groups.items():
+            try: quote=quotes[code]
+            except (KeyError,ValueError): continue
+            orders.append({"supplier_code":code,"lines":[{"sku":l["sku"],"quantity":l["quantity"],"reason":l["reason"]} for l in ls],"quote":quote})
+        return {"orders":orders,"total":str(total),"budget_remaining":str(remaining),"fits_budget":total<=remaining,
+                "method":"Urgency-first heuristic: rank projected stockouts, choose deadline-feasible suppliers by lead then price, group supplier lines, then shrink least-urgent quantities by pack size. Not a global optimum."}
+
+    def create_purchase_order(self, supplier_code: str, idempotency_key: str, lines: list[dict[str, Any]]) -> str:
+        return str(self._rpc("inventory_agent_create_draft", {"p_supplier_code":supplier_code,"p_idempotency_key":idempotency_key,"p_lines":lines}))
+
+    def send_purchase_order(self, po_id: str) -> bool:
+        return bool(self._rpc("inventory_agent_send_order", {"p_po_id":po_id}))
+
+    def log_decision(self, decision: str, rationale: str, evidence: dict[str, Any] | None = None) -> int:
+        return int(self._rpc("inventory_agent_record_decision", {"p_decision":decision,"p_rationale":rationale,"p_evidence":evidence or {}}))
+
+    def reset_scenario(self, scenario: str = "disruption") -> str:
+        """Trusted notebook/controller utility; never include in model tools."""
+        return str(self._rpc("inventory_agent_admin_reset", {"p_scenario":scenario}))
+
+    def receive_due(self) -> int:
+        """Trusted notebook/controller utility; deliberately excluded from model tools."""
+        return int(self._rpc("inventory_agent_receive_due_orders"))
+
+    def advance_clock(self, days: int) -> str:
+        """Trusted notebook/controller utility; deliberately excluded from model tools."""
+        return str(self._rpc("inventory_agent_admin_advance_clock", {"p_days":days}))
+
+
+def create_service_from_env() -> InventoryService:
+    return InventoryService.from_env()

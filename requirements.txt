@@ -1,0 +1,15 @@
+# Pinned runtime packages for the LangGraph agent and durable Postgres checkpointer.
+# Direct checkpointer dependencies are pinned to the frozen schema's source version.
+langgraph-checkpoint-postgres==3.2.1
+langgraph-checkpoint==4.3.2
+langgraph==1.2.24
+langchain-core==1.8.0
+langchain-openai==1.8.5
+ormsgpack==1.12.2
+orjson==3.13.0
+psycopg==3.3.9
+psycopg-pool==3.3.3
+# Stage 2 runtime and test dependencies (Python 3.12).
+supabase==2.34.1
+pydantic==2.14.4
+pytest==9.0.1
