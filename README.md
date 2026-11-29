@@ -57,6 +57,17 @@ The notebook has separate reset, outcome-check, same-thread follow-up, clock-adv
 
 The project already contained populated `public.checkpoint_migrations`, `public.checkpoints`, `public.checkpoint_blobs`, and `public.checkpoint_writes` tables before this work. They have RLS disabled. Direct ACL checks currently show no `SELECT` grant to `anon` or `authenticated`, but the Supabase table inspection emitted a critical RLS advisory. These pre-existing tables were left unchanged; the new checkpoint tables are isolated in `inventory_checkpoints`.
 
+
+## Stage 4 scenarios and observed execution
+
+[`notebooks/inventory-agent-stage4.ipynb`](notebooks/inventory-agent-stage4.ipynb) is built from the self-contained Stage 3 notebook cells and [`inventory_agent/stage4.py`](inventory_agent/stage4.py). Rebuild Stage 3 and Stage 4 with `node scripts/build_colab_notebook.mjs` followed by `node scripts/build_stage4_notebook.mjs`. Both notebook builders validate JSON, structure, and cleared outputs; Stage 4 additionally checks scenario coverage and no repository imports. It uses separate run cells for disruption, anomaly, consolidation, budget, and injection, each of which resets the demo and derives a fresh thread ID before invoking the configured model.
+
+Acceptance outputs are computed from streamed model tool calls/results and current-run database snapshots. The notebook also includes deterministic anomaly demand/EOQ comparison, a checkpoint reconnection check on the same thread without a model call, an optional same-thread follow-up, and a trusted draft/send/advance/receive idempotency demonstration. `tests/transactional_order_guards.sql` independently checks the single 10,000-unit rejection and the split 700 + 700 cumulative-cap rejection inside a rolled-back transaction. Discussion questions and setup/troubleshooting guidance are embedded in the notebook. No scenario has been represented as completed unless its actual outputs are saved.
+
+The exact direct package versions are pinned in `requirements.txt` and the notebook install cell is generated from it. The dependency pins were checked for compatibility against the declared LangGraph/LangChain ranges, but this workspace does not have a working Python 3.12 environment to run a fresh resolver/install. A transitive, hash-locked freeze therefore still needs to be produced and validated in Colab or another clean Python 3.12 environment.
+
+Live Stage 4 scenarios, the integration SQL script, and checkpoint reconnect/follow-up remain outstanding: no accessible Colab runtime, working Python 3.12, or explicitly configured empty `TEST_DATABASE_URL` was available in this workspace. The current Supabase demo was not reset or written to in this Stage 4 build. Do not treat the scenario acceptance prompts as observed results. Run the integration test only against an empty disposable database with migrations applied, then run the five notebook scenario cells in order with the intended Colab Secrets configured. Record the resulting `STAGE4_SUMMARY` and transition/persistence outputs in `reports/stage4-scenario-results.md`.
+
 ## Scenario reset and exercise clock
 
 There is one row in `inventory.demo_state` containing the current `run_id`, scenario, simulated date, deadline, active SKUs, trusted cumulative caps, currency, and shared budget. The initial scenario is `disruption`, on March 1, 2026, with a March 15, 2026 deadline and a USD 20,000 budget.

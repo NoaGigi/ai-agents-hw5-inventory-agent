@@ -153,9 +153,17 @@ class InventoryService:
         return {"lines": details, "merchandise": str(money(merch)), "ordering_fee": str(fee),
                 "shipping": str(shipping), "total": str(money(merch + fee + shipping))}
 
-    def calculate_eoq(self, sku: str, supplier_code: str | None = None, holding_rate: Decimal = Decimal("0.20")) -> dict[str, Any]:
+    def calculate_eoq(
+        self,
+        sku: str,
+        supplier_code: str | None = None,
+        holding_rate: Decimal = Decimal("0.20"),
+        exclude_sales_ids: list[str] | None = None,
+    ) -> dict[str, Any]:
         if holding_rate <= ZERO: raise ValueError("holding_rate must be positive")
-        st = self.state(); demand = Decimal(self.estimate_demand(sku)["average_daily_demand"]) * Decimal(365)
+        st = self.state()
+        demand_summary = self.estimate_demand(sku, exclude_sales_ids)
+        demand = Decimal(demand_summary["average_daily_demand"]) * Decimal(365)
         offers = [o for o in self.get_supplier_options(sku) if supplier_code is None or o["supplier_code"] == supplier_code]
         if not offers: raise ValueError("No matching supplier offer")
         results = []
@@ -185,7 +193,7 @@ class InventoryService:
                             "candidate_quantities": candidates, "candidate_costs": [
                                 {"quantity": q, "quote": self._quote(self._supplier(st, o["supplier_code"]),
                                   [{"sku": sku, "quantity": q, "offer": o}])} for q in candidates]})
-        return {"sku": sku, "holding_rate": str(holding_rate), "suppliers": results,
+        return {"sku": sku, "holding_rate": str(holding_rate), "demand": demand_summary, "suppliers": results,
                 "formula": "sqrt(2 * annual_demand * supplier_ordering_fee / (unit_price * holding_rate))"}
 
     @staticmethod

@@ -71,6 +71,14 @@ def test_annotated_exclusion_validated_and_denominator_stays_90(service):
     assert Decimal(baseline["average_daily_demand"])>Decimal(excluded["average_daily_demand"])
     with pytest.raises(ValueError): service.estimate_demand("PEN-BLU",["2026-02-20"])
 
+def test_eoq_uses_the_same_annotated_sales_exclusion_as_demand(service):
+    baseline = service.calculate_eoq("PEN-BLU", "DESK")
+    excluded = service.calculate_eoq("PEN-BLU", "DESK", exclude_sales_ids=["2026-02-19"])
+    assert baseline["demand"]["excluded_sales_ids"] == []
+    assert excluded["demand"]["excluded_sales_ids"] == ["2026-02-19"]
+    assert Decimal(baseline["demand"]["annual_demand"]) > Decimal(excluded["demand"]["annual_demand"])
+    assert Decimal(baseline["suppliers"][0]["eoq"]) > Decimal(excluded["suppliers"][0]["eoq"])
+
 def test_consolidation_one_fee_and_shipping(service):
     lines=[{"sku":"PEN-BLU","quantity":100},{"sku":"NOTE-A","quantity":100},{"sku":"MARK-A","quantity":100}]
     basket=service.order_total_cost("DESK",lines)

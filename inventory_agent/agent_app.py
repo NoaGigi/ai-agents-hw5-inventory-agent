@@ -264,7 +264,7 @@ def render_graph_updates(updates: Any) -> None:
                     print(f"\nTool result [{message.name}]:\n{message.content}")
 
 
-def stream_turn(graph: Any, prompt: str, thread_id: str, mode: str = "analysis", scenario: str | None = None) -> None:
+def stream_turn(graph: Any, prompt: str, thread_id: str, mode: str = "analysis", scenario: str | None = None) -> list[Any]:
     if mode not in {"analysis", "replenishment"}:
         raise ValueError("mode must be 'analysis' or 'replenishment'")
     if not thread_id:
@@ -274,7 +274,9 @@ def stream_turn(graph: Any, prompt: str, thread_id: str, mode: str = "analysis",
         "recursion_limit": GRAPH_RECURSION_LIMIT,
     }
     try:
-        render_graph_updates(graph.stream({"messages": [HumanMessage(content=prompt)]}, config, stream_mode="updates"))
+        updates = list(graph.stream({"messages": [HumanMessage(content=prompt)]}, config, stream_mode="updates"))
+        render_graph_updates(updates)
+        return updates
     except Exception as exc:
         print(f"Graph run interrupted ({type(exc).__name__}). A requested create/send may have completed; inspect current orders before retrying.")
         raise
