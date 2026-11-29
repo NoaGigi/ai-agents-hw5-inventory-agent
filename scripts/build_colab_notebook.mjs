@@ -30,11 +30,20 @@ const appSource = read("inventory_agent/agent_app.py").replace(
 const requirements = read("requirements.txt").split("\n")
   .map((line) => line.trim())
   .filter((line) => line && !line.startsWith("#"))
+  .map((line) => line.includes("[") ? `"${line}"` : line)
   .join(" ");
+const directRequirements = requirements.replaceAll('"', "").split(/\s+/);
+if (directRequirements.some((line) => /^langchain-core==|^langgraph-checkpoint==/.test(line))) {
+  throw new Error("Do not directly pin LangChain core/checkpoint; let the pinned integrations resolve their compatible ranges");
+}
+if (!directRequirements.some((line) => /^langgraph-checkpoint-postgres==3\.2\.1$/.test(line)) ||
+    !directRequirements.some((line) => /^psycopg\[binary\]==3\.3\.9$/.test(line))) {
+  throw new Error("Checkpoint DDL source and the tested binary psycopg runtime must remain pinned");
+}
 
 const cells = [
   mdCell(`# Inventory Agent — Stage 3\n\nSelf-contained Colab exercise with one explicit LangGraph agent and the 13 deterministic Stage 2 tools. No repository download or upload is needed. Reset, clock advancement, receipt, and connection closing live in separate notebook cells. The exercise only simulates purchase orders; it never contacts suppliers.`),
-  mdCell(`## 1. Install pinned packages\n\nRun this first in a Python 3.12 Colab runtime. The pinned runtime packages match the repository requirements.`),
+  mdCell(`## 1. Install pinned packages\n\nRun this first in a Python 3.12 Colab runtime. Direct runtime integrations are pinned in the repository requirements; LangChain core and checkpoint base packages resolve within their compatible dependency ranges.`),
   codeCell(`%pip install -q ${requirements}`),
   mdCell(`## 2. Load application source\n\nThe next three cells are generated from the repository's Python source files at build time. They are embedded here so the notebook runs without importing this repository or downloading project files.`),
   codeCell(serviceSource),
@@ -89,7 +98,7 @@ for (const cell of check.cells) {
   }
 }
 const runtime = check.cells.filter((c) => c.cell_type === "code").map((c) => c.source.join("")).join("\n");
-for (const required of ["MessagesState", "StateGraph", "ToolNode", "tools_condition", "START", "END", "langgraph-checkpoint-postgres", "reset_scenario"]) {
+for (const required of ["MessagesState", "StateGraph", "ToolNode", "tools_condition", "START", "END", "langgraph-checkpoint-postgres", "psycopg[binary]==3.3.9", "reset_scenario"]) {
   // The checkpoint package appears in the pinned install command; reset is a service utility.
   if (!runtime.includes(required) && required !== "reset_scenario") throw new Error(`Notebook missing ${required}`);
 }
