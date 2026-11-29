@@ -5,8 +5,9 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.runnables import RunnableConfig, RunnableLambda
+from langchain_core.runnables import RunnableLambda
 from langgraph.checkpoint.postgres import PostgresSaver
+from langgraph.config import get_config
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
 from psycopg.rows import dict_row
@@ -168,16 +169,16 @@ def build_inventory_graph(llm: Any, tools: list[Any], checkpointer: Any = None):
     model_with_tools = llm.bind_tools(tools)
     tool_node = ToolNode(tools, handle_tool_errors=_tool_error_message)
 
-    def agent_node(state: MessagesState, config: RunnableConfig):
-        config = config or {}
+    def agent_node(state: MessagesState):
+        config = get_config()
         configurable = config.get("configurable", {})
         mode = configurable.get("order_mode", "analysis")
         system = SystemMessage(content=SYSTEM_INSTRUCTIONS + f"\n\nCurrent turn mode: {mode}.")
         reply = model_with_tools.invoke([system, *state["messages"]])
         return {"messages": [reply]}
 
-    def guarded_tool_node(state: MessagesState, config: RunnableConfig):
-        config = config or {}
+    def guarded_tool_node(state: MessagesState):
+        config = get_config()
         last = state["messages"][-1]
         configurable = config.get("configurable", {})
         mode = configurable.get("order_mode", "analysis")
@@ -220,12 +221,6 @@ def build_inventory_graph(llm: Any, tools: list[Any], checkpointer: Any = None):
                 if isinstance(message, ToolMessage):
                     results_by_id[message.tool_call_id] = message
         return {"messages": [results_by_id[call["id"]] for call in calls]}
-
-    # LangGraph inspects raw annotations when deciding whether to inject config.
-    # Keep this assertion to catch future-annotations/string regressions before compile.
-    for node in (agent_node, guarded_tool_node):
-        if node.__annotations__.get("config") is not RunnableConfig:
-            raise TypeError(f"{node.__name__} must expose the RunnableConfig class at runtime")
 
     builder = StateGraph(MessagesState)
     builder.add_node("agent", agent_node)

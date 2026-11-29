@@ -27,6 +27,12 @@ const appSource = read("inventory_agent/agent_app.py").replace(
   /if globals\(\)\.get\("__package__"\):\n    from \.service import InventoryService\n    from \.tools import build_model_tools\n/,
   "# InventoryService and build_model_tools are defined in earlier self-contained cells.\n",
 );
+if (!appSource.includes("from langgraph.config import get_config") ||
+    !appSource.includes("def agent_node(state: MessagesState):") ||
+    !appSource.includes("def guarded_tool_node(state: MessagesState):") ||
+    appSource.includes("node.__annotations__")) {
+  throw new Error("Graph nodes must read config with get_config() and accept only MessagesState");
+}
 const requirements = read("requirements.txt").split("\n")
   .map((line) => line.trim())
   .filter((line) => line && !line.startsWith("#"))
@@ -98,7 +104,7 @@ for (const cell of check.cells) {
   }
 }
 const runtime = check.cells.filter((c) => c.cell_type === "code").map((c) => c.source.join("")).join("\n");
-for (const required of ["MessagesState", "StateGraph", "ToolNode", "tools_condition", "START", "END", "langgraph-checkpoint-postgres", "psycopg[binary]==3.3.9", "reset_scenario"]) {
+for (const required of ["MessagesState", "StateGraph", "ToolNode", "tools_condition", "START", "END", "get_config", "langgraph-checkpoint-postgres", "psycopg[binary]==3.3.9", "reset_scenario"]) {
   // The checkpoint package appears in the pinned install command; reset is a service utility.
   if (!runtime.includes(required) && required !== "reset_scenario") throw new Error(`Notebook missing ${required}`);
 }
