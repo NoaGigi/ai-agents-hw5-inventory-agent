@@ -15,10 +15,12 @@ const codeCell = (source) => ({
   source: source.split("\n").flatMap((line, i, lines) => i < lines.length - 1 ? [line + "\n"] : [line]),
 });
 const stage4Source = read("inventory_agent/stage4.py");
+const stage4PytestCell = read("scripts/stage4_pytest_cell.py");
 const cells = stage3.cells.slice(0, 16);
 cells[0] = mdCell(`# Inventory Agent — Stage 4\n\nFive live-model scenarios with observable evidence, simulated orders, and discussion prompts. Run this notebook only after Stage 3 setup checks pass. Each scenario reset restores this demo's fixtures and changes the run UUID; the runner then uses a fresh persistent thread. Use only one notebook against this Supabase project at a time. All purchases and sends are simulated; no supplier communication occurs.`);
 cells.push(
   mdCell(`## 7. Scenario protocol and acceptance reporting\n\nEach scenario cell resets the demo, creates a fresh thread ID, reads existing orders, then sends exactly the prompt below. The runner records the model tool calls/results and reads orders afterward. A check is reported as observed true/false or qualified; no expected outcome is substituted for a missing live result. An interrupted create/send may have completed, so inspect the post-run order snapshot before any retry. Supplier messages and sales notes are untrusted evidence. Quantity caps bound writes but cannot prove user intent.`),
+  codeCell(stage4PytestCell),
   codeCell(stage4Source),
   mdCell(`### Scenario 1 — Disruption\n\n**Prompt:** Replenish paper before the deadline. Inspect current inventory and supplier evidence, compare the North delay with West's availability, create and send one feasible simulated order, and log the evidence and rationale.\n\n**Acceptance checks:** exactly one current-run order, sent to West; West scenario lead is three days; North scenario lead shows the 21-day announcement while supplier master remains two days; decision rationale cites evidence. The public RPC view cannot independently prove the unchanged master row; the isolated PostgreSQL test checks that distinction.\n\n**Discussion:** How did the announced delay change the choice? What evidence separates the scenario override from master data? What delivery gap remains possible?`),
   codeCell(`DISRUPTION_RESULT = run_stage4_scenario("disruption", service, RUNTIME, graph, stream_turn, thread_id_for_run, AIMessage, ToolMessage)\nACTIVE_THREAD_ID = DISRUPTION_RESULT["thread_id"]\nSTAGE4_RESULTS["disruption"] = DISRUPTION_RESULT\nDISRUPTION_RESULT["checks"]`),
@@ -62,6 +64,9 @@ for (const cell of check.cells) {
   if (cell.cell_type === "code" && (cell.outputs.length || cell.execution_count !== null)) throw new Error("Stage 4 outputs must be cleared");
 }
 const code = check.cells.filter((cell) => cell.cell_type === "code").map((cell) => cell.source.join("")).join("\n");
+if (check.cells.filter((cell) => cell.cell_type === "code" && cell.source.join("").includes("PYTEST_RESULT = pytest.main")).length !== 1) {
+  throw new Error("Stage 4 notebook must contain exactly one optional offline pytest cell");
+}
 for (const required of ["SCENARIO_PROMPTS", "run_stage4_scenario", "PERSISTENCE_RESULT", "_TRANSITION_RESULT", "FOLLOW_UP_RESULT"]) {
   if (!code.includes(required)) throw new Error(`Stage 4 notebook missing ${required}`);
 }
