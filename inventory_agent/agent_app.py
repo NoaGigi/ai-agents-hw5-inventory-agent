@@ -6,7 +6,7 @@ from typing import Any, Callable
 from urllib.parse import parse_qs, urlparse
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
-from langchain_core.runnables import RunnableLambda
+from langchain_core.runnables import RunnableConfig, RunnableLambda
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode, tools_condition
@@ -169,7 +169,7 @@ def build_inventory_graph(llm: Any, tools: list[Any], checkpointer: Any = None):
     model_with_tools = llm.bind_tools(tools)
     tool_node = ToolNode(tools, handle_tool_errors=_tool_error_message)
 
-    def agent_node(state: MessagesState, config: dict[str, Any] | None = None):
+    def agent_node(state: MessagesState, config: RunnableConfig | None = None):
         config = config or {}
         configurable = config.get("configurable", {})
         mode = configurable.get("order_mode", "analysis")
@@ -177,7 +177,7 @@ def build_inventory_graph(llm: Any, tools: list[Any], checkpointer: Any = None):
         reply = model_with_tools.invoke([system, *state["messages"]])
         return {"messages": [reply]}
 
-    def guarded_tool_node(state: MessagesState, config: dict[str, Any] | None = None):
+    def guarded_tool_node(state: MessagesState, config: RunnableConfig | None = None):
         config = config or {}
         last = state["messages"][-1]
         configurable = config.get("configurable", {})
@@ -325,11 +325,11 @@ class ScriptedModel:
         def respond(messages: list[Any]):
             self.calls += 1
             if self.calls == 1:
-                return AIMessage(tool_calls=[{
+                return AIMessage(content="", tool_calls=[{
                     "name": "list_inventory", "args": {}, "id": "offline-list-inventory", "type": "tool_call"
                 }])
             if self.calls == 2:
-                return AIMessage(tool_calls=[{
+                return AIMessage(content="", tool_calls=[{
                     "name": "create_purchase_order",
                     "args": {"supplier_code": "DESK", "idempotency_key": "consolidation:DESK",
                              "lines": [{"sku": "PEN-BLU", "quantity": 100}]},
