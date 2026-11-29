@@ -1,8 +1,19 @@
 from inventory_agent.agent_app import (
+    _tool_error_message,
     run_inline_graph_self_test,
     thread_id_for_run,
     validate_session_pooler_uri,
 )
+
+
+def test_tool_error_message_includes_detail_and_redacts_secrets(monkeypatch):
+    secret = "test-secret-value-that-must-not-appear"
+    monkeypatch.setenv("SUPABASE_KEY", secret)
+    message = _tool_error_message(TypeError(f"serialization failed; key={secret}"))
+    assert "TypeError: serialization failed" in message
+    assert "[REDACTED]" in message
+    assert secret not in message
+    assert "the write may already have completed" in message
 
 
 def test_scripted_graph_routes_tools_and_blocks_analysis_write():

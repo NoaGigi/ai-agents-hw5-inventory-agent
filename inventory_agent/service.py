@@ -305,8 +305,20 @@ class InventoryService:
         return {"orders":orders,"total":str(total),"budget_remaining":str(remaining),"fits_budget":total<=remaining,
                 "method":"Urgency-first heuristic: rank projected stockouts, choose deadline-feasible suppliers by lead then price, group supplier lines, then shrink least-urgent quantities by pack size. Not a global optimum."}
 
-    def create_purchase_order(self, supplier_code: str, idempotency_key: str, lines: list[dict[str, Any]]) -> str:
-        return str(self._rpc("inventory_agent_create_draft", {"p_supplier_code":supplier_code,"p_idempotency_key":idempotency_key,"p_lines":lines}))
+    def create_purchase_order(self, supplier_code: str, idempotency_key: str, lines: list[Any]) -> str:
+        # StructuredTool validates nested CostLine values as Pydantic objects. Convert
+        # them back to plain JSON values before supabase-py serializes RPC parameters.
+        json_lines = []
+        for line in lines:
+            if isinstance(line, dict):
+                json_lines.append(line)
+            elif hasattr(line, "model_dump"):
+                json_lines.append(line.model_dump(mode="json"))
+            elif hasattr(line, "dict"):
+                json_lines.append(line.dict())
+            else:
+                raise TypeError("Each purchase-order line must be a mapping or Pydantic model")
+        return str(self._rpc("inventory_agent_create_draft", {"p_supplier_code":supplier_code,"p_idempotency_key":idempotency_key,"p_lines":json_lines}))
 
     def send_purchase_order(self, po_id: str) -> bool:
         return bool(self._rpc("inventory_agent_send_order", {"p_po_id":po_id}))

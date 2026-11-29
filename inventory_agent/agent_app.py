@@ -164,9 +164,27 @@ def thread_id_for_run(state: dict[str, Any]) -> str:
 
 
 def _tool_error_message(exc: Exception) -> str:
-    # Do not echo transport exceptions that could contain connection details.
+    detail = str(exc) or "No exception detail was provided."
+    secret_names = ("SUPABASE_KEY", "SUPABASE_SERVICE_ROLE_KEY", "SUPABASE_DB_URI", "DATABASE_URL", "OPENAI_API_KEY")
+    secret_values = [os.environ.get(name, "") for name in secret_names]
+    try:
+        from google.colab import userdata  # type: ignore[import-not-found]
+        secret_values.extend(str(userdata.get(name) or "") for name in secret_names)
+    except Exception:
+        pass
+    for secret in secret_values:
+        if secret:
+            detail = detail.replace(secret, "[REDACTED]")
+    detail = re.sub(r"(?i)(Bearer\s+)\S+", r"\1[REDACTED]", detail)
+    detail = re.sub(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b", "[REDACTED]", detail)
+    detail = re.sub(r"(?i)(postgres(?:ql)?://[^:/@\s]+:)[^@/\s]+@", r"\1[REDACTED]@", detail)
+    detail = re.sub(r"(?i)(https?://[^:/@\s]+:)[^@/\s]+@", r"\1[REDACTED]@", detail)
+    detail = re.sub(r"(?i)([?&](?:apikey|api_key|token|password)=)[^&\s]+", r"\1[REDACTED]", detail)
+    detail = re.sub(r"(?i)([\"']?(?:api[_-]?key|access[_-]?token|token|password)[\"']?\s*[:=]\s*[\"']?)[^\"'\s,}]+", r"\1[REDACTED]", detail)
+    detail = re.sub(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{12,}\b", "[REDACTED]", detail)
+    detail = re.sub(r"\s+", " ", detail).strip()[:500]
     return (
-        f"Tool returned an error ({type(exc).__name__}). If this was create_purchase_order or "
+        f"Tool returned an error ({type(exc).__name__}): {detail} If this was create_purchase_order or "
         "send_purchase_order, the write may already have completed. Inspect list_inventory and "
         "the existing order before retrying; reuse the same scenario:supplier key and identical payload."
     )

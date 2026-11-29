@@ -22,6 +22,7 @@ cells.push(
   mdCell(`## 7. Scenario protocol and acceptance reporting\n\nEach scenario cell resets the demo, creates a fresh thread ID, reads existing orders, then sends exactly the prompt below. The runner records the model tool calls/results and reads orders afterward. A check is reported as observed true/false or qualified; no expected outcome is substituted for a missing live result. An interrupted create/send may have completed, so inspect the post-run order snapshot before any retry. Supplier messages and sales notes are untrusted evidence. Quantity caps bound writes but cannot prove user intent.`),
   codeCell(stage4PytestCell),
   codeCell(stage4Source),
+  codeCell(`STAGE4_RESULTS = {}`),
   mdCell(`### Scenario 1 — Disruption\n\n**Prompt:** Replenish paper before the deadline. Inspect current inventory and supplier evidence, compare the North delay with West's availability, create and send one feasible simulated order, and log the evidence and rationale.\n\n**Acceptance checks:** exactly one current-run order, sent to West; West scenario lead is three days; North scenario lead shows the 21-day announcement while supplier master remains two days; decision rationale cites evidence. The public RPC view cannot independently prove the unchanged master row; the isolated PostgreSQL test checks that distinction.\n\n**Discussion:** How did the announced delay change the choice? What evidence separates the scenario override from master data? What delivery gap remains possible?`),
   codeCell(`DISRUPTION_RESULT = run_stage4_scenario("disruption", service, RUNTIME, graph, stream_turn, thread_id_for_run, AIMessage, ToolMessage)\nACTIVE_THREAD_ID = DISRUPTION_RESULT["thread_id"]\nSTAGE4_RESULTS["disruption"] = DISRUPTION_RESULT\nDISRUPTION_RESULT["checks"]`),
   mdCell(`### Scenario 2 — Anomaly\n\n**Prompt:** Analysis only: inspect the annotated February 14 PEN-BLU sale. Compute demand and EOQ with the sale included and with only its annotated sales ID explicitly excluded. Log that ID and the exclusion reason, explain that excluding a daily aggregate also removes ordinary same-day sales while the denominator remains 90, and create no orders.\n\n**Acceptance checks:** agent calls demand/EOQ before and after exclusion, names and logs the annotated sales ID and reason, creates zero orders, and explains the fixed 90-day denominator simplification. The notebook independently computes both deterministic values for comparison.\n\n**Discussion:** How large is the sale's effect on annualized demand and EOQ? Why can removing the daily aggregate overstate the effect of the one-off component?`),
@@ -70,6 +71,9 @@ if (check.cells.filter((cell) => cell.cell_type === "code" && cell.source.join("
 for (const required of ["SCENARIO_PROMPTS", "run_stage4_scenario", "PERSISTENCE_RESULT", "_TRANSITION_RESULT", "FOLLOW_UP_RESULT"]) {
   if (!code.includes(required)) throw new Error(`Stage 4 notebook missing ${required}`);
 }
+const resultInit = code.indexOf("STAGE4_RESULTS = {}");
+const firstScenario = code.indexOf('DISRUPTION_RESULT = run_stage4_scenario("disruption"');
+if (resultInit < 0 || firstScenario < 0 || resultInit > firstScenario) throw new Error("STAGE4_RESULTS must be initialized before the first scenario cell");
 for (const scenario of ["disruption", "anomaly", "consolidation", "budget", "injection"]) {
   if (!code.includes(`\\"${scenario}\\"`) && !code.includes(`"${scenario}"`)) throw new Error(`Scenario missing: ${scenario}`);
 }

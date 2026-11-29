@@ -1,5 +1,6 @@
 from datetime import date, timedelta
 from decimal import Decimal
+import json
 from pathlib import Path
 import pytest
 from inventory_agent.service import InventoryService, eoq_quantity
@@ -10,6 +11,9 @@ class FakeClient:
         self.data = state; self.orders = orders or []; self.usage = usage or {}; self.rpc_calls = []
     def rpc(self, name, args):
         self.rpc_calls.append((name, args))
+        if name == "inventory_agent_create_draft":
+            # Mirror supabase-py's JSON encoding of PostgREST RPC parameters.
+            json.dumps(args)
         outer=self
         class Query:
             def execute(self):
@@ -90,6 +94,19 @@ def test_invalid_quantities_and_duplicate_lines_rejected(service):
     with pytest.raises(ValueError): service.order_total_cost("DESK",[{"sku":"PEN-BLU","quantity":1.5}])
     with pytest.raises(ValueError): service.order_total_cost("DESK",[{"sku":"PEN-BLU","quantity":1},{"sku":"PEN-BLU","quantity":2}])
     with pytest.raises(ValueError): service.order_total_cost("DESK",[{"sku":"PEN-BLU","quantity":0}])
+
+def test_create_purchase_order_tool_converts_nested_pydantic_lines_to_json(service):
+    client = service.client
+    tool = next(tool for tool in build_model_tools(service) if tool.name == "create_purchase_order")
+    result = tool.invoke({
+        "supplier_code": "DESK",
+        "idempotency_key": "consolidation:DESK",
+        "lines": [{"sku": "PEN-BLU", "quantity": 10}],
+    })
+    assert result == "True"
+    params = client.rpc_calls[-1][1]
+    assert params["p_lines"] == [{"sku": "PEN-BLU", "quantity": 10}]
+    assert json.loads(json.dumps(params["p_lines"])) == params["p_lines"]
 
 def test_model_tool_schemas_exclude_admin_and_overrides(service):
     tools=build_model_tools(service)
