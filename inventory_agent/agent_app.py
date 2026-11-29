@@ -1,5 +1,4 @@
 """Explicit LangGraph app and Colab runtime helpers; no LLM is created at import time."""
-from __future__ import annotations
 
 import os
 from typing import Any, Callable
@@ -169,7 +168,7 @@ def build_inventory_graph(llm: Any, tools: list[Any], checkpointer: Any = None):
     model_with_tools = llm.bind_tools(tools)
     tool_node = ToolNode(tools, handle_tool_errors=_tool_error_message)
 
-    def agent_node(state: MessagesState, config: RunnableConfig | None = None):
+    def agent_node(state: MessagesState, config: RunnableConfig):
         config = config or {}
         configurable = config.get("configurable", {})
         mode = configurable.get("order_mode", "analysis")
@@ -177,7 +176,7 @@ def build_inventory_graph(llm: Any, tools: list[Any], checkpointer: Any = None):
         reply = model_with_tools.invoke([system, *state["messages"]])
         return {"messages": [reply]}
 
-    def guarded_tool_node(state: MessagesState, config: RunnableConfig | None = None):
+    def guarded_tool_node(state: MessagesState, config: RunnableConfig):
         config = config or {}
         last = state["messages"][-1]
         configurable = config.get("configurable", {})
@@ -221,6 +220,12 @@ def build_inventory_graph(llm: Any, tools: list[Any], checkpointer: Any = None):
                 if isinstance(message, ToolMessage):
                     results_by_id[message.tool_call_id] = message
         return {"messages": [results_by_id[call["id"]] for call in calls]}
+
+    # LangGraph inspects raw annotations when deciding whether to inject config.
+    # Keep this assertion to catch future-annotations/string regressions before compile.
+    for node in (agent_node, guarded_tool_node):
+        if node.__annotations__.get("config") is not RunnableConfig:
+            raise TypeError(f"{node.__name__} must expose the RunnableConfig class at runtime")
 
     builder = StateGraph(MessagesState)
     builder.add_node("agent", agent_node)
