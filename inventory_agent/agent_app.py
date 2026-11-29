@@ -1,8 +1,9 @@
 """Explicit LangGraph app and Colab runtime helpers; no LLM is created at import time."""
 
 import os
+import re
 from typing import Any, Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlsplit
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.runnables import RunnableLambda
@@ -63,12 +64,30 @@ def load_colab_secrets() -> dict[str, str]:
 
 
 def validate_session_pooler_uri(uri: str) -> None:
-    parsed = urlparse(uri)
+    try:
+        parsed = urlsplit(uri)
+    except ValueError:
+        raise ValueError("SUPABASE_DB_URI must be a valid PostgreSQL URI") from None
     query = parse_qs(parsed.query)
     sslmode = (query.get("sslmode") or [""])[0].lower()
-    if parsed.scheme not in {"postgres", "postgresql"} or not parsed.hostname:
+    if parsed.scheme not in {"postgres", "postgresql"} or not parsed.netloc:
         raise ValueError("SUPABASE_DB_URI must be a PostgreSQL URI")
-    if parsed.port != 5432 or not parsed.hostname.lower().endswith(".pooler.supabase.com"):
+
+    # Parse the DNS host and port from the authority without using address parsers.
+    # Supabase's session-pooler host is a DNS name, not an IP literal.
+    host_port = parsed.netloc.rsplit("@", 1)[-1]
+    if host_port.startswith("[") or host_port.count(":") != 1:
+        raise ValueError("Use the Supabase session-pooler URI on port 5432")
+    hostname, port_text = host_port.rsplit(":", 1)
+    hostname = hostname.rstrip(".").lower()
+    labels = hostname.split(".")
+    valid_dns_label = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
+    is_pooler_host = (
+        len(labels) >= 4
+        and labels[-3:] == ["pooler", "supabase", "com"]
+        and all(valid_dns_label.fullmatch(label) for label in labels)
+    )
+    if not port_text.isascii() or not port_text.isdecimal() or int(port_text) != 5432 or not is_pooler_host:
         raise ValueError("Use the Supabase session-pooler URI on port 5432")
     if sslmode not in {"require", "verify-ca", "verify-full"}:
         raise ValueError("SUPABASE_DB_URI must require SSL (sslmode=require or stronger)")

@@ -33,6 +33,10 @@ if (!appSource.includes("from langgraph.config import get_config") ||
     appSource.includes("node.__annotations__")) {
   throw new Error("Graph nodes must read config with get_config() and accept only MessagesState");
 }
+if (!appSource.includes("def validate_session_pooler_uri(uri: str) -> None:") ||
+    appSource.includes("parsed.hostname") || appSource.includes("ipaddress.")) {
+  throw new Error("Session-pooler validation must accept DNS hosts without IP address parsing");
+}
 const requirements = read("requirements.txt").split("\n")
   .map((line) => line.trim())
   .filter((line) => line && !line.startsWith("#"))
@@ -55,6 +59,8 @@ const cells = [
   codeCell(serviceSource),
   codeCell(toolsSource),
   codeCell(appSource),
+  codeCell(`validate_session_pooler_uri("postgresql://demo@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require")
+print("Supabase session-pooler DNS hostname validation passed.")`),
   mdCell(`## 3. Offline graph smoke test\n\nThis uses an in-memory scripted model and a fake service. It makes no OpenAI, Supabase, or PostgreSQL calls.`),
   codeCell(`SCRIPTED_GRAPH_RESULT = run_inline_graph_self_test()\nassert SCRIPTED_GRAPH_RESULT["external_api_calls"] == 0\nassert SCRIPTED_GRAPH_RESULT["analysis_write_blocked"] is True\nassert SCRIPTED_GRAPH_RESULT["tool_count"] == 13\nSCRIPTED_GRAPH_RESULT`),
   mdCell(`## 4. PostgreSQL reconnection test — no model call\n\nAdd only the \`SUPABASE_DB_URI\` Colab Secret to run this test. It opens a session-pooler connection, checks the frozen schema versions, closes that pool, opens a fresh pool, and checks again. It does not construct or call an LLM.`),
@@ -104,7 +110,7 @@ for (const cell of check.cells) {
   }
 }
 const runtime = check.cells.filter((c) => c.cell_type === "code").map((c) => c.source.join("")).join("\n");
-for (const required of ["MessagesState", "StateGraph", "ToolNode", "tools_condition", "START", "END", "get_config", "langgraph-checkpoint-postgres", "psycopg[binary]==3.3.9", "reset_scenario"]) {
+for (const required of ["MessagesState", "StateGraph", "ToolNode", "tools_condition", "START", "END", "get_config", "aws-1-ap-northeast-1.pooler.supabase.com", "langgraph-checkpoint-postgres", "psycopg[binary]==3.3.9", "reset_scenario"]) {
   // The checkpoint package appears in the pinned install command; reset is a service utility.
   if (!runtime.includes(required) && required !== "reset_scenario") throw new Error(`Notebook missing ${required}`);
 }

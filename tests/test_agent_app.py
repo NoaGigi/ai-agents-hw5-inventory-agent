@@ -25,7 +25,7 @@ def test_thread_id_is_stable_per_run_and_changes_after_reset():
 
 
 def test_session_pooler_uri_requires_ssl_port_5432():
-    validate_session_pooler_uri("postgresql://example@aws-0-us-east-1.pooler.supabase.com:5432/postgres?sslmode=require")
+    validate_session_pooler_uri("postgresql://example@aws-1-ap-northeast-1.pooler.supabase.com:5432/postgres?sslmode=require")
     for invalid in (
         "postgresql://example@db.example.com:5432/postgres?sslmode=require",
         "postgresql://example@aws-0-us-east-1.pooler.supabase.com:6543/postgres?sslmode=require",
