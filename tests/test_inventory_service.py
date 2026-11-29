@@ -1,12 +1,15 @@
 from datetime import date, timedelta
 from decimal import Decimal
+from pathlib import Path
 import pytest
 from inventory_agent.service import InventoryService, eoq_quantity
 from inventory_agent.tools import build_model_tools, CreateOrderArgs
 
 class FakeClient:
-    def __init__(self, state, orders=None, usage=None): self.data = state; self.orders = orders or []; self.usage = usage or {}
+    def __init__(self, state, orders=None, usage=None):
+        self.data = state; self.orders = orders or []; self.usage = usage or {}; self.rpc_calls = []
     def rpc(self, name, args):
+        self.rpc_calls.append((name, args))
         outer=self
         class Query:
             def execute(self):
@@ -30,6 +33,23 @@ def fixture_state():
 
 @pytest.fixture
 def service(): return InventoryService(FakeClient(fixture_state()))
+
+def test_reset_scenario_uses_scoped_admin_rpc():
+    client = FakeClient(fixture_state())
+    service = InventoryService(client)
+    assert service.reset_scenario("anomaly") == "True"
+    assert client.rpc_calls == [("inventory_agent_admin_reset", {"p_scenario": "anomaly"})]
+
+def test_reset_migration_adds_predicates_to_all_table_clears():
+    migration_path = Path(__file__).parents[1] / "migrations" / "20261129154827_inventory_agent_reset_delete_predicates.sql"
+    migration = migration_path.read_text(encoding="utf-8")
+    table_names = (
+        "agent_decisions", "po_lines", "purchase_orders", "demo_state", "supplier_messages",
+        "sales_history", "stock", "price_breaks", "supplier_products", "products", "suppliers",
+    )
+    assert "format('DELETE FROM %I WHERE true;', v_table)" in migration
+    assert "v_count <> 11" in migration
+    assert all(f"'{name}'" in migration for name in table_names)
 
 def test_eoq_reference_1000_10_2():
     assert eoq_quantity(Decimal(1000),Decimal(10),Decimal(10),Decimal("0.2")) == Decimal(100)

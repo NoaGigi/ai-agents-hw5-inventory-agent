@@ -20,6 +20,7 @@ Applied migration files are in [`migrations/`](migrations/). Their numeric prefi
 | `20261128222318` | `inventory_agent_stage2_python_support` |
 | `20261128223406` | `inventory_agent_order_usage_read` |
 | `20261128224557` | `inventory_agent_run_orders_read` |
+| `20261129154827` | `inventory_agent_reset_delete_predicates` |
 
 No database credentials or service keys are stored in this repository.
 
@@ -36,7 +37,7 @@ model_tools = build_model_tools(service)
 
 `build_model_tools(service)` returns exactly 13 LangChain `StructuredTool`s: inventory, history, supplier options/messages, demand, EOQ, reorder point, stockout prediction, order costing/planning, draft creation, sending, and decision logging. `list_inventory` includes current-run order IDs, statuses, lines, and idempotency keys so the agent can inspect existing orders first. Tool schemas reject extra properties. They accept no client key, SQL, budget override, or quantity-cap override. Writes use the validated RPCs; SQL remains the source of truth for draft prices, caps, and budget.
 
-Stage 2 and 3 add three narrow RPC migrations: `20261128222318_inventory_agent_stage2_python_support` adds sent-order due dates and separate service-role-only notebook/controller RPCs for reset and clock advancement; `20261128223406_inventory_agent_order_usage_read` exposes only per-SKU reserved quantities for cap-aware planning; `20261128224557_inventory_agent_run_orders_read` exposes order identity and lines for current-run idempotency checks. `reset_scenario`, `advance_clock`, and `receive_due` are Python utilities only and are omitted from the model tool list. Reset, clock advancement, and receipt remain separate actions. These migrations do not alter `public.checkpoint_*` or checkpoint storage.
+Stage 2 and 3 add four narrow RPC migrations: `20261128222318_inventory_agent_stage2_python_support` adds sent-order due dates and separate service-role-only notebook/controller RPCs for reset and clock advancement; `20261128223406_inventory_agent_order_usage_read` exposes only per-SKU reserved quantities for cap-aware planning; `20261128224557_inventory_agent_run_orders_read` exposes order identity and lines for current-run idempotency checks; `20261129154827_inventory_agent_reset_delete_predicates` updates the fixture reset function so every table-clearing delete has an explicit `WHERE true` predicate required by Supabase safe-update protection. `reset_scenario`, `advance_clock`, and `receive_due` are Python utilities only and are omitted from the model tool list. Reset, clock advancement, and receipt remain separate actions. These migrations do not alter `public.checkpoint_*` or checkpoint storage.
 
 Demand uses the preceding 90 calendar dates, including missing days as zero, and annualizes the mean by 365. Sales rows are identified by their SKU/date composite key, so only an annotated date inside the window can be excluded. Excluding the row also removes any ordinary sales that day; the denominator stays at 90. EOQ and costs use `Decimal`; costs are displayed to two decimals. Stockout projection runs 366 days and applies sent-order receipts at the beginning of each due date. An existing delivery does not imply that a prior inventory gap was solved.
 

@@ -307,7 +307,7 @@ class InventoryService:
         return int(self._rpc("inventory_agent_record_decision", {"p_decision":decision,"p_rationale":rationale,"p_evidence":evidence or {}}))
 
     def reset_scenario(self, scenario: str = "disruption") -> str:
-        """Trusted notebook/controller utility; never include in model tools."""
+        """Run the scoped database fixture-reset RPC; never include in model tools."""
         return str(self._rpc("inventory_agent_admin_reset", {"p_scenario":scenario}))
 
     def receive_due(self) -> int:

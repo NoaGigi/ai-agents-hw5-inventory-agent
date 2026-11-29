@@ -27,6 +27,7 @@ const appSource = read("inventory_agent/agent_app.py").replace(
   /if globals\(\)\.get\("__package__"\):\n    from \.service import InventoryService\n    from \.tools import build_model_tools\n/,
   "# InventoryService and build_model_tools are defined in earlier self-contained cells.\n",
 );
+const resetMigration = read("migrations/20261129154827_inventory_agent_reset_delete_predicates.sql");
 if (!appSource.includes("from langgraph.config import get_config") ||
     !appSource.includes("def agent_node(state: MessagesState):") ||
     !appSource.includes("def guarded_tool_node(state: MessagesState):") ||
@@ -36,6 +37,10 @@ if (!appSource.includes("from langgraph.config import get_config") ||
 if (!appSource.includes("def validate_session_pooler_uri(uri: str) -> None:") ||
     appSource.includes("parsed.hostname") || appSource.includes("ipaddress.")) {
   throw new Error("Session-pooler validation must accept DNS hosts without IP address parsing");
+}
+if (!resetMigration.includes("format('DELETE FROM %I WHERE true;', v_table)") ||
+    !resetMigration.includes("v_count <> 11")) {
+  throw new Error("The applied reset migration must predicate-check all 11 table-clearing deletes");
 }
 const requirements = read("requirements.txt").split("\n")
   .map((line) => line.trim())
