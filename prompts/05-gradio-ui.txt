@@ -1,0 +1,26 @@
+Implement Exercise 6 — Task 1: A Gradio UI for the inventory agent.
+
+Save this exact prompt text into `prompts/05-gradio-ui.txt` first.
+
+Requirements to build:
+1. Create a clean UI module `inventory_agent/ui.py` (with `build_gradio_app(...)` and `launch_gradio_app(...)` entry points) that connects to the exact same LangGraph agent, tools, and PostgreSQL/Supabase database used by the notebook (`open_agent`, `new_thread_id`, `turn_config`, `run_turn`). Ensure `gradio` is listed in `requirements.txt` and installed in `.venv`.
+2. Conversation & Browser Reload Persistence (following Lecture 5):
+   - Typing a request in the chat interface streams/returns the agent's answer from the same graph and database.
+   - Store the active `thread_id` in `gr.BrowserState` and restore the conversation on page load/reload via `demo.load` reading `graph.get_state(turn_config(thread_id))` from the PostgreSQL checkpointer (falling back to the latest active run thread or a new thread if `BrowserState` is empty).
+3. Human-Only Controls (never exposed as model tools):
+   - A dropdown to select a scenario and click **Reset Scenario** (resets the demo state in the database, creates a fresh `thread_id`, updates `BrowserState`, clears the chat display for the new run, and refreshes all status panels).
+   - A free numeric input field (`days`, default `1`, minimum `1`, integer) paired with an **Advance Clock** button (calls the existing clock-advance/receive service method and immediately refreshes all UI panels).
+   - Verify explicitly in code and unit tests that neither reset nor advancing the clock is ever bound as a tool to the LLM.
+4. Live Simulation Dashboard & "Under the Hood" Transparency:
+   - Top status bar displaying: **Simulated Date**, **Budget Left** (remaining vs. $20,000 cap), **Active Thread ID**, and **Mode** (`replenishment` vs. `analysis`).
+   - Live tables updated after every agent turn, reset, or clock advance:
+     * **Current Run Orders** (PO ID, supplier, status, due date, total cost).
+     * **Live Inventory** (SKU, on-hand stock, reorder/safety thresholds, incoming due dates).
+     * **Supplier Messages Inbox** (date, supplier, message text).
+   - **"Under the Hood" Live Trace panel**: while the agent is still calling tools (and after it finishes), stream live updates of each tool call (`tool_name` + arguments), tool result summary, and logged entries from `agent_decisions` so a manager can see what the agent is doing in real time.
+5. Security:
+   - API keys and database credentials must be loaded strictly from Colab Secrets (`google.colab.userdata`) or environment variables — never accepted as inputs on the Gradio page.
+6. Notebook & Verification:
+   - Update `scripts/build_stage4_notebook.mjs` so `notebooks/inventory-agent-ex6.ipynb` includes a dedicated Gradio UI launch cell at the end (using `launch_gradio_app(..., share=True)` when running in Colab) and regenerate `notebooks/inventory-agent-ex6.ipynb`.
+   - Add unit tests in `tests/` covering the Gradio UI state helpers, reset/clock handlers, reload thread restoration via `graph.get_state`, and verifying reset/clock are absent from model tools.
+   - Run `.venv\Scripts\python.exe -m pytest -q` and validate the regenerated notebook. Do not implement Tasks 2–5 yet.

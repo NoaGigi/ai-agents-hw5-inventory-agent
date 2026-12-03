@@ -47,17 +47,38 @@ cells.push(
   codeCell(`checkpoint_pool.close()\nprint("Checkpoint connection pool closed.")`),
 );
 
+// The Colab notebook stays self-contained: inline the tested UI module while
+// reusing the notebook's already initialized service, graph, tools, and pool.
+const uiSource = read("inventory_agent/ui.py").replace(
+  /\nfrom \.agent_app import \([\s\S]*?\n\)\n/,
+  "\n# Uses initialize_runtime, thread_id_for_run, and the graph helpers above.\n",
+);
+// The install cell is inherited from Stage 3; add the pinned Gradio requirement.
+const gradioPin = read("requirements.txt").split("\n").map((line) => line.trim()).find((line) => /^gradio==/.test(line));
+if (!gradioPin) throw new Error("requirements.txt must pin gradio");
+const pipCell = cells.find((cell) => cell.cell_type === "code" && cell.source.join("").includes("%pip install"));
+if (!pipCell) throw new Error("Stage 4 notebook must keep the pinned %pip install cell");
+if (!pipCell.source.join("").includes("gradio==")) {
+  pipCell.source = codeCell(`${pipCell.source.join("").trimEnd()} ${gradioPin}`).source;
+}
+cells.splice(-2, 2);
+cells.push(
+  mdCell(`## 15. Gradio inventory-agent dashboard\n\nLaunch the same checkpointed graph, Supabase service, and model tools in a Gradio interface. The browser stores only its active thread ID; conversation history is restored from the PostgreSQL checkpointer. Reset and clock controls remain human-only.`),
+  codeCell(uiSource),
+  codeCell(`RUNTIME["state"] = service.state()\nACTIVE_THREAD_ID = thread_id_for_run(RUNTIME["state"])\ntry:\n    import google.colab  # type: ignore[import-not-found]\n    _GRADIO_SHARE = True\nexcept ImportError:\n    _GRADIO_SHARE = False\nlaunch_gradio_app(RUNTIME, share=True if _GRADIO_SHARE else False)`),
+);
+
 const notebook = {
   cells,
   metadata: {
-    colab: { name: "inventory-agent-stage4.ipynb", provenance: [], toc_visible: true },
+    colab: { name: "inventory-agent-ex6.ipynb", provenance: [], toc_visible: true },
     kernelspec: { display_name: "Python 3", language: "python", name: "python3" },
     language_info: { name: "python", version: "3.12" },
   },
   nbformat: 4,
   nbformat_minor: 5,
 };
-const output = path.join(root, "notebooks", "inventory-agent-stage4.ipynb");
+const output = path.join(root, "notebooks", "inventory-agent-ex6.ipynb");
 fs.writeFileSync(output, JSON.stringify(notebook, null, 1) + "\n", "utf8");
 const check = JSON.parse(fs.readFileSync(output, "utf8"));
 if (check.nbformat !== 4 || check.cells.length < 30) throw new Error("Stage 4 notebook structure check failed");
@@ -78,4 +99,15 @@ for (const scenario of ["disruption", "anomaly", "consolidation", "budget", "inj
   if (!code.includes(`\\"${scenario}\\"`) && !code.includes(`"${scenario}"`)) throw new Error(`Scenario missing: ${scenario}`);
 }
 if (/from\s+inventory_agent|import\s+inventory_agent|drive\.google\.com\/uc\?export=download/.test(code)) throw new Error("Stage 4 notebook imports or downloads repository files");
-console.log(`Built notebooks/inventory-agent-stage4.ipynb with ${check.cells.length} cells; JSON, structure, scenario coverage, and cleared-output checks passed.`);
+const launchCell = check.cells.at(-1);
+const launchSource = launchCell?.source?.join("") || "";
+if (launchCell?.cell_type !== "code" || !launchSource.includes("launch_gradio_app(RUNTIME") || !launchSource.includes("share=True")) {
+  throw new Error("Exercise 6 notebook must end with a shared Colab Gradio launch cell");
+}
+if (!code.includes(`%pip install`) || !code.includes(gradioPin)) {
+  throw new Error(`Exercise 6 notebook must install ${gradioPin}`);
+}
+for (const required of ["gr.BrowserState", "restore_browser_session", "handle_reset", "handle_advance_clock", "agent_decisions"]) {
+  if (!code.includes(required)) throw new Error(`Gradio UI notebook cell missing ${required}`);
+}
+console.log(`Built notebooks/inventory-agent-ex6.ipynb with ${check.cells.length} cells; JSON, structure, scenario coverage, and cleared-output checks passed.`);

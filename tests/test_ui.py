@@ -1,0 +1,195 @@
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from langchain_core.messages import AIMessage, HumanMessage
+
+from inventory_agent.tools import build_model_tools
+from inventory_agent.ui import (
+    _assert_human_controls_are_not_tools,
+    build_gradio_app,
+    conversation_from_state,
+    handle_advance_clock,
+    handle_reset,
+    new_thread_id,
+    restore_browser_session,
+    turn_config,
+)
+from inventory_agent.service import InventoryService
+
+
+def fixture_state():
+    return {
+        "run_id": "run-initial",
+        "scenario": "consolidation",
+        "simulated_date": "2026-03-01",
+        "currency": "USD",
+        "budget": "20000.00",
+        "budget_reserved": "0.00",
+        "active_skus": ["PEN-BLU"],
+        "products": [{
+            "sku": "PEN-BLU", "name": "Blue Pen", "on_hand": 5,
+            "safety_stock": 2, "daily_sales": [{"units": 2} for _ in range(90)],
+        }],
+        "suppliers": [{"offers": [{"sku": "PEN-BLU", "lead_time_days": 2}]}],
+        "supplier_messages": [],
+    }
+
+
+class FakeGraph:
+    def __init__(self, messages=None):
+        self.messages = messages or []
+        self.configs = []
+
+    def get_state(self, config):
+        self.configs.append(config)
+        return SimpleNamespace(values={"messages": self.messages})
+
+
+class FakeService:
+    def __init__(self):
+        self.current = fixture_state()
+        self.current["budget_reserved"] = "125.00"
+        self.current["supplier_messages"] = [
+            {"supplier": "WEST", "message": "Delivery remains available."}
+        ]
+        self.current["products"][0].update({"name": "Blue Pen", "on_hand": 5, "safety_stock": 2})
+        self.reset_calls = []
+        self.advance_calls = []
+        self.receive_calls = 0
+
+    def state(self):
+        return self.current
+
+    def _run_orders(self):
+        return [{
+            "po_id": "po-1", "supplier_code": "WEST", "status": "sent",
+            "due_on": "2026-03-03", "total": "25.00",
+            "lines": [{"sku": "PEN-BLU", "quantity": 10}],
+        }]
+
+    def reset_scenario(self, scenario):
+        self.reset_calls.append(scenario)
+        self.current = dict(self.current, scenario=scenario, run_id=f"run-{len(self.reset_calls)}")
+
+    def advance_clock(self, days):
+        self.advance_calls.append(days)
+        return "2026-03-02"
+
+    def receive_due(self):
+        self.receive_calls += 1
+        return 1
+
+
+def _runtime(service=None, graph=None, tools=None):
+    service = service or FakeService()
+    return {
+        "service": service,
+        "graph": graph or FakeGraph(),
+        "tools": tools or [],
+        "state": service.state(),
+        "checkpoint_pool": None,
+    }
+
+
+def test_thread_and_turn_config_helpers_are_stable_and_validated():
+    run = {"scenario": "budget", "run_id": "run-123"}
+    assert new_thread_id(run) == new_thread_id(run) == "inventory-budget-run-123"
+    assert new_thread_id() != new_thread_id()
+    assert turn_config("inventory-budget-run-123", "replenishment", "budget") == {
+        "configurable": {
+            "thread_id": "inventory-budget-run-123",
+            "order_mode": "replenishment",
+            "scenario": "budget",
+        },
+        "recursion_limit": 30,
+    }
+    with pytest.raises(ValueError):
+        turn_config("thread", "unsafe-mode")
+
+
+def test_reload_restores_browser_thread_from_checkpoint():
+    graph = FakeGraph([HumanMessage(content="Check stock"), AIMessage(content="Stock is low.")])
+    service = FakeService()
+    thread_id, conversation = restore_browser_session(graph, service, "saved-thread")
+    assert thread_id == "saved-thread"
+    assert conversation == [
+        {"role": "user", "content": "Check stock"},
+        {"role": "assistant", "content": "Stock is low."},
+    ]
+    assert graph.configs == [turn_config("saved-thread")]
+
+
+def test_empty_browser_state_uses_latest_run_thread_and_reads_checkpoint():
+    graph = FakeGraph([HumanMessage(content="Prior request")])
+    service = FakeService()
+    thread_id, conversation = restore_browser_session(graph, service, "")
+    assert thread_id == "inventory-consolidation-run-initial"
+    assert conversation == [{"role": "user", "content": "Prior request"}]
+    assert graph.configs[0] == turn_config(thread_id)
+
+
+def test_reset_handler_uses_human_service_and_returns_fresh_thread_and_panels():
+    service = FakeService()
+    runtime = _runtime(service)
+    thread_id, panels = handle_reset(runtime, "anomaly", "analysis")
+    status, orders, inventory, messages, decisions = panels
+    assert service.reset_calls == ["anomaly"]
+    assert thread_id == "inventory-anomaly-run-1"
+    assert runtime["state"]["scenario"] == "anomaly"
+    assert "Active Thread ID" in status and thread_id in status
+    assert orders[0][0] == "po-1"
+    assert inventory[0][0] == "PEN-BLU"
+    assert messages[0][1:] == ["WEST", "Delivery remains available."]
+    assert decisions == []
+
+
+def test_advance_clock_handler_advances_then_receives_and_refreshes_panels():
+    service = FakeService()
+    runtime = _runtime(service)
+    notice, panels = handle_advance_clock(runtime, 2, "saved-thread", "replenishment")
+    assert service.advance_calls == [2]
+    assert service.receive_calls == 1
+    assert "2026-03-02" in notice and "received 1" in notice
+    assert "Mode:** `replenishment`" in panels[0]
+    with pytest.raises(ValueError, match="integer"):
+        handle_advance_clock(runtime, 1.5, "saved-thread")
+
+
+def test_reset_and_clock_controls_are_not_bound_to_model_tools():
+    service = InventoryService(object())
+    tools = build_model_tools(service)
+    names = {tool.name for tool in tools}
+    assert len(names) == 13
+    assert names.isdisjoint({"reset_scenario", "advance_clock", "receive_due"})
+    _assert_human_controls_are_not_tools(tools)
+    with pytest.raises(ValueError, match="Human-only controls"):
+        _assert_human_controls_are_not_tools([SimpleNamespace(name="advance_clock")])
+
+
+def test_gradio_app_builds_with_injected_runtime_without_credentials(monkeypatch):
+    # Without a running loop, Gradio's safe_get_lock/safe_get_stop_event call
+    # asyncio.new_event_loop(), which opens a Windows socketpair and can hang or fail
+    # in restricted runners. Unbound asyncio primitives are enough to build the UI.
+    # queueing imports safe_get_lock by name; routes resolves it via gradio.utils.
+    monkeypatch.setattr("gradio.utils.safe_get_lock", asyncio.Lock)
+    monkeypatch.setattr("gradio.utils.safe_get_stop_event", asyncio.Event)
+    monkeypatch.setattr("gradio.queueing.safe_get_lock", asyncio.Lock)
+    gradio_ui = __import__("gradio")
+    app = build_gradio_app(_runtime())
+    assert isinstance(app, gradio_ui.Blocks)
+    assert app.title == "Inventory Agent — Exercise 6"
+    browser_states = [block for block in app.blocks.values() if isinstance(block, gradio_ui.BrowserState)]
+    assert len(browser_states) == 1
+    assert not any(
+        isinstance(block, gradio_ui.Textbox) and block.type == "password"
+        for block in app.blocks.values()
+    )
+    labels = {getattr(block, "label", None) for block in app.blocks.values()}
+    assert not any(label and ("key" in label.lower() or "password" in label.lower()) for label in labels)
+    assert any(
+        target[1] == "load"
+        for dep in app.config["dependencies"]
+        for target in dep.get("targets", [])
+    )
+
