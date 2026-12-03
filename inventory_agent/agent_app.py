@@ -184,7 +184,7 @@ def _tool_error_message(exc: Exception) -> str:
     detail = re.sub(r"\bsk-(?:proj-)?[A-Za-z0-9_-]{12,}\b", "[REDACTED]", detail)
     detail = re.sub(r"\s+", " ", detail).strip()[:500]
     return (
-        f"Tool returned an error ({type(exc).__name__}): {detail} If this was create_purchase_order or "
+        f"Tool returned an error ({type(exc).__name__}: {detail}) If this was create_purchase_order or "
         "send_purchase_order, the write may already have completed. Inspect list_inventory and "
         "the existing order before retrying; reuse the same scenario:supplier key and identical payload."
     )
