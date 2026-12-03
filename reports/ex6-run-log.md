@@ -29,4 +29,19 @@ Unchanged but re-checked: `test_scheduled_receipt_applies_at_start_of_due_day` s
 
 - `.venv\Scripts\python.exe -m pytest -q`: 44 passed, 5 skipped. The skipped tests need PostgreSQL and run only with `TEST_DATABASE_URL`.
 - Both notebook builders' validation passed. All code cells parse, and the inline offline pytest cell passed its 5 tests.
-- **Outstanding:** the migration and the PostgreSQL checks (`tests/test_inventory_integration.py` Task 2 tests and `tests/transactional_order_guards.sql`) have not been run against a database yet, and the migration has not been applied to the Supabase project.
+- PostgreSQL verification (2026-12-03): all 12 migrations were applied in order to a throwaway local PostgreSQL 16.2 database (`pgserver` 0.1.4 binaries, Supabase roles `anon`, `authenticated` and `service_role` with `BYPASSRLS`). The new migration's built-in checks passed (2,160 seed rows ending February 28; `seed_daily_demand` reproduces every non-annotated seed row). `tests/transactional_order_guards.sql` passed, including its Task 2 block. With `TEST_DATABASE_URL` set, `pytest -q` reported 54 passed. `service_role` can run the full clock path, and `anon` is denied.
+- Fixed while running the PostgreSQL tests: `test_concurrent_budget_enforcement` had never run before. It passed each `(key, sku, qty)` tuple to `pool.map` as a single argument; it now passes three argument lists.
+- **Outstanding:** the migration has not been applied to the Supabase project.
+
+To repeat the database run on Windows, the PostgreSQL binaries must sit in an ASCII-only folder. With the Hebrew project path or username, `initdb` fails with `invalid byte sequence for encoding "UTF8"`. Copy `.venv/Lib/site-packages/pgserver/pginstall` to a folder such as `C:\Users\Public\...`, run `initdb`/`pg_ctl` from there, create the three Supabase roles, apply `migrations/*.sql` in order, then set `TEST_DATABASE_URL`.
+
+## Task 1 follow-up — Gradio UI cleanup
+
+Prompt: `prompts/05b-gradio-ui-cleanup.txt`.
+
+- The status bar shows only Simulated Date and Budget Left.
+- All human-only controls sit in one row: Mode, Days with Advance Clock, and Reset Scenario with a red Reset button.
+- A thread-switcher row sits above the chat: Thread ID, Load (any saved conversation, read-only) and New Chat (a fresh thread; the database is not reset). Reload restore through `gr.BrowserState` and `demo.load` is unchanged.
+- The data tables are in tabs: Live Inventory, Orders, Supplier Inbox and Agent Decisions. Column headers are short, and PO IDs are shown as their first 8 characters. "Sold yesterday" is now a plain number, because the date is always the day before the simulated date.
+- The live trace is a single table in a collapsed "Under the Hood · Live Trace" accordion.
+- Bug found by previewing the page in a browser: the notice line was updated with a plain dict, which Gradio 6 rejects. Advance Clock, Reset, Load and New Chat all failed with "Could not postprocess output component". This was already present in the Task 1 code; unit tests never ran the click handlers. The handlers now use `gr.update`, and `test_every_button_handler_returns_values_gradio_can_render` runs each handler's outputs through Gradio's own `postprocess`.

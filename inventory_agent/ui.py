@@ -22,14 +22,19 @@ from .agent_app import (
 SCENARIOS = ("disruption", "anomaly", "consolidation", "budget", "injection")
 MODE_CHOICES = ("analysis", "replenishment")
 DEMO_BUDGET_CAP = Decimal("20000.00")
-ORDER_HEADERS = ("PO ID", "Supplier", "Status", "Due date", "Total cost")
+ORDER_HEADERS = ("PO", "Supplier", "Status", "Due", "Total")
 INVENTORY_HEADERS = (
-    "SKU", "Product", "On hand", "Reorder point", "Safety stock", "Incoming due dates",
-    "Sold yesterday", "Unmet demand (simulated)",
+    "SKU", "Product", "On hand", "Reorder pt", "Safety", "Incoming",
+    "Sold yesterday", "Unmet demand",
 )
-MESSAGE_HEADERS = ("Simulated date (as-of)", "Supplier", "Message")
+MESSAGE_HEADERS = ("Date", "Supplier", "Message")
 TRACE_HEADERS = ("Event", "Details")
 DECISION_HEADERS = ("Date", "Decision", "Rationale", "Evidence")
+MAX_THREAD_ID_LENGTH = 200
+DASHBOARD_CSS = """
+.compact-row { align-items: end; gap: 8px; }
+.compact-row button { min-width: 0; }
+"""
 
 
 def open_agent() -> dict[str, Any]:
@@ -153,7 +158,11 @@ def _decision_rows(runtime: Mapping[str, Any], run_id: str) -> list[list[Any]]:
 def dashboard_snapshot(
     runtime: Mapping[str, Any], thread_id: str, mode: str = "analysis"
 ) -> tuple[str, list[list[Any]], list[list[Any]], list[list[Any]], list[list[Any]]]:
-    """Create status, current-run orders, stock, message and decision views."""
+    """Create status, current-run orders, stock, message and decision views.
+
+    The status bar shows only the simulated date and budget; the thread ID and mode
+    are visible in their own controls. The arguments stay for a stable call signature.
+    """
     service = runtime["service"]
     state = service.state()
     orders = service._run_orders()
@@ -164,11 +173,10 @@ def dashboard_snapshot(
     left = cap - reserved
     status = (
         f"**Simulated Date:** {state['simulated_date']}　|　"
-        f"**Budget Left:** ${left:,.2f} / ${DEMO_BUDGET_CAP:,.2f} {currency}　|　"
-        f"**Active Thread ID:** `{thread_id}`　|　**Mode:** `{mode}`"
+        f"**Budget Left:** ${left:,.2f} / ${DEMO_BUDGET_CAP:,.2f} {currency}"
     )
     order_rows = [
-        [row.get("po_id", ""), row.get("supplier_code", ""), row.get("status", ""),
+        [_short_id(row.get("po_id", "")), row.get("supplier_code", ""), row.get("status", ""),
          row.get("due_on", ""), f"${Decimal(str(row.get('total', '0'))):,.2f}"]
         for row in orders
     ]
@@ -200,8 +208,8 @@ def dashboard_snapshot(
         lead_days = min((int(item["lead_time_days"]) for item in offers), default=0)
         safety = int(product.get("safety_stock", 0))
         reorder = (average * lead_days + Decimal(safety)).quantize(Decimal("0.01"))
-        last = sales[-1] if sales else {}
-        sold_yesterday = f"{int(last.get('units', 0))} ({last.get('date', '—')})" if last else "—"
+        # Sales rows run through yesterday, so the last row is yesterday's sales.
+        sold_yesterday = int(sales[-1].get("units", 0)) if sales else 0
         unmet = sum(int(row.get("unmet_demand", 0) or 0) for row in sales)
         inventory_rows.append([
             sku, product.get("name", ""), int(product.get("on_hand", 0)), str(reorder), safety,
@@ -213,6 +221,32 @@ def dashboard_snapshot(
         for row in state.get("supplier_messages", []) or []
     ]
     return status, order_rows, inventory_rows, message_rows, _decision_rows(runtime, run_id)
+
+
+def _notice(message: str) -> Any:
+    """Show the notice line (Gradio 6 needs gr.update, not a plain dict)."""
+    return gr.update(value=message, visible=True)
+
+
+def _short_id(value: Any) -> str:
+    """Shorten a UUID for display (first 8 characters); short IDs are unchanged."""
+    text = str(value or "")
+    return f"{text[:8]}…" if len(text) > 12 else text
+
+
+def load_thread(graph: Any, thread_id: str | None) -> tuple[str, list[dict[str, str]]]:
+    """Load any saved conversation by its checkpoint thread ID (read-only)."""
+    thread = (thread_id or "").strip()
+    if not thread:
+        raise ValueError("Enter a thread ID to load")
+    if len(thread) > MAX_THREAD_ID_LENGTH:
+        raise ValueError(f"Thread IDs are at most {MAX_THREAD_ID_LENGTH} characters")
+    return thread, conversation_from_state(graph, thread)
+
+
+def start_new_chat() -> str:
+    """A fresh checkpoint thread for a new conversation; the database is not reset."""
+    return new_thread_id()
 
 
 def restore_browser_session(
@@ -318,27 +352,46 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
         browser_thread = gr.BrowserState(default_value="", storage_key="inventory-agent-ex6-thread")
         gr.Markdown("# Inventory Agent · Simulation Console")
         status = gr.Markdown("Loading simulation state…")
-        with gr.Row():
-            mode = gr.Radio(choices=list(MODE_CHOICES), value="analysis", label="Mode")
-            scenario = gr.Dropdown(choices=list(SCENARIOS), value=initial["scenario"], label="Reset scenario")
-            reset_button = gr.Button("Reset Scenario", variant="stop")
-            days = gr.Number(
-                value=1, label="Days (each day: deliveries arrive, then sales)",
-                minimum=1, maximum=90, precision=0, step=1,
-            )
-            advance_button = gr.Button("Advance Clock")
+
+        # Human-only controls in one compact row; none of these is ever a model tool.
+        with gr.Row(equal_height=True, elem_classes="compact-row"):
+            mode = gr.Radio(choices=list(MODE_CHOICES), value="analysis", label="Mode", scale=2, min_width=220)
+            days = gr.Number(value=1, label="Days", minimum=1, maximum=90, precision=0, step=1,
+                             scale=1, min_width=90)
+            advance_button = gr.Button("Advance Clock", scale=1, min_width=120)
+            scenario = gr.Dropdown(choices=list(SCENARIOS), value=initial["scenario"],
+                                   label="Reset Scenario", scale=2, min_width=160)
+            reset_button = gr.Button("Reset", variant="stop", scale=1, min_width=90)
         notice = gr.Markdown(visible=False)
+
         with gr.Row():
-            with gr.Column(scale=3):
-                chat = gr.Chatbot(label="Conversation", height=480, buttons=["copy_all"])
+            with gr.Column(scale=4, min_width=340):
+                with gr.Row(equal_height=True, elem_classes="compact-row"):
+                    thread_box = gr.Textbox(label="Thread ID", value=initial_thread_id, max_lines=1, scale=4)
+                    load_button = gr.Button("Load", size="sm", scale=1, min_width=70)
+                    new_chat_button = gr.Button("New Chat", size="sm", scale=1, min_width=90)
+                chat = gr.Chatbot(label="Conversation", height=500, buttons=["copy_all"])
                 prompt = gr.Textbox(label="Message", placeholder="Ask about inventory, suppliers, or request replenishment…", lines=2)
-            with gr.Column(scale=2):
-                orders = gr.Dataframe(headers=list(ORDER_HEADERS), datatype=["str"] * len(ORDER_HEADERS), label="Current Run Orders", interactive=False, wrap=True)
-                inventory = gr.Dataframe(headers=list(INVENTORY_HEADERS), datatype=["str"] * len(INVENTORY_HEADERS), label="Live Inventory", interactive=False, wrap=True)
-                supplier_messages = gr.Dataframe(headers=list(MESSAGE_HEADERS), datatype=["str"] * len(MESSAGE_HEADERS), label="Supplier Messages Inbox", interactive=False, wrap=True)
-        with gr.Accordion("Under the Hood · Live Trace", open=True):
-            trace = gr.Dataframe(headers=list(TRACE_HEADERS), datatype=["str", "str"], label="Tool calls and results", interactive=False, wrap=True)
-            decisions = gr.Dataframe(headers=list(DECISION_HEADERS), datatype=["str"] * len(DECISION_HEADERS), label="Logged agent decisions", interactive=False, wrap=True)
+            with gr.Column(scale=7, min_width=420):
+                with gr.Tabs():
+                    with gr.Tab("Live Inventory"):
+                        inventory = gr.Dataframe(headers=list(INVENTORY_HEADERS), datatype=["str"] * len(INVENTORY_HEADERS),
+                                                 interactive=False, wrap=False, show_label=False)
+                    with gr.Tab("Orders"):
+                        orders = gr.Dataframe(headers=list(ORDER_HEADERS), datatype=["str"] * len(ORDER_HEADERS),
+                                              interactive=False, wrap=False, show_label=False)
+                    with gr.Tab("Supplier Inbox"):
+                        supplier_messages = gr.Dataframe(headers=list(MESSAGE_HEADERS), datatype=["str"] * len(MESSAGE_HEADERS),
+                                                         interactive=False, wrap=True, show_label=False,
+                                                         column_widths=["15%", "15%", "70%"])
+                    with gr.Tab("Agent Decisions"):
+                        decisions = gr.Dataframe(headers=list(DECISION_HEADERS), datatype=["str"] * len(DECISION_HEADERS),
+                                                 interactive=False, wrap=True, show_label=False,
+                                                 column_widths=["12%", "22%", "36%", "30%"])
+
+        with gr.Accordion("Under the Hood · Live Trace", open=False):
+            trace = gr.Dataframe(headers=list(TRACE_HEADERS), datatype=["str", "str"], interactive=False,
+                                 wrap=True, show_label=False, column_widths=["22%", "78%"])
 
         panels = [status, orders, inventory, supplier_messages, decisions]
 
@@ -346,33 +399,45 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
             thread_id, history = restore_browser_session(runtime["graph"], runtime["service"], saved_thread, selected_mode)
             runtime["state"] = runtime["service"].state()
             dashboard = dashboard_snapshot(runtime, thread_id, selected_mode)
-            return thread_id, history, *dashboard
+            return thread_id, thread_id, history, *dashboard
 
-        demo.load(on_load, inputs=[browser_thread, mode], outputs=[browser_thread, chat, *panels])
+        demo.load(on_load, inputs=[browser_thread, mode], outputs=[browser_thread, thread_box, chat, *panels])
 
-        def on_mode_change(selected_mode: str, active_thread: str | None):
-            thread = active_thread or initial_thread_id
-            current = dashboard_snapshot(runtime, thread, selected_mode)
-            return current[0]
+        def on_load_thread(requested: str | None):
+            try:
+                thread, history = load_thread(runtime["graph"], requested)
+            except ValueError as exc:
+                raise gr.Error(str(exc)) from exc
+            message = f"Loaded thread `{thread}` ({len(history)} message(s))."
+            return thread, thread, history, [], _notice(message)
 
-        mode.change(on_mode_change, inputs=[mode, browser_thread], outputs=[status])
+        load_button.click(
+            on_load_thread,
+            inputs=[thread_box],
+            outputs=[browser_thread, thread_box, chat, trace, notice],
+        )
+
+        def on_new_chat():
+            thread = start_new_chat()
+            message = f"Started a new chat on thread `{thread}`. The simulation was not reset."
+            return thread, thread, [], [], _notice(message)
+
+        new_chat_button.click(on_new_chat, outputs=[browser_thread, thread_box, chat, trace, notice])
 
         def on_reset(selected_scenario: str, selected_mode: str):
             thread, dashboard = handle_reset(runtime, selected_scenario, selected_mode)
-            return thread, [], [], *dashboard, {
-                "value": f"Scenario reset to **{selected_scenario}**.", "visible": True
-            }
+            return thread, thread, [], [], *dashboard, _notice(f"Scenario reset to **{selected_scenario}**.")
 
         reset_button.click(
             on_reset,
             inputs=[scenario, mode],
-            outputs=[browser_thread, chat, trace, *panels, notice],
+            outputs=[browser_thread, thread_box, chat, trace, *panels, notice],
         )
 
         def on_advance(day_count: int | float | None, active_thread: str | None, selected_mode: str):
             thread = active_thread or initial_thread_id
             message, dashboard = handle_advance_clock(runtime, day_count, thread, selected_mode)
-            return thread, *dashboard, {"value": message, "visible": True}
+            return thread, *dashboard, _notice(message)
 
         advance_button.click(
             on_advance,
@@ -384,7 +449,8 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
             history = list(history or [])
             prompt_text = (user_text or "").strip()
             if not prompt_text:
-                yield history, [], *dashboard_snapshot(runtime, active_thread or initial_thread_id, selected_mode), active_thread or initial_thread_id
+                thread = active_thread or initial_thread_id
+                yield history, [], *dashboard_snapshot(runtime, thread, selected_mode), thread, thread
                 return
             thread = active_thread or new_thread_id(runtime["service"].state())
             state = runtime["service"].state()
@@ -402,17 +468,17 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
                                 if text:
                                     history.append({"role": "assistant", "content": text})
                     dashboard = dashboard_snapshot(runtime, thread, selected_mode)
-                    yield history, trace_rows, *dashboard, thread
+                    yield history, trace_rows, *dashboard, thread, thread
             except Exception as exc:
                 history.append({"role": "assistant", "content": _tool_error_message(exc)})
                 dashboard = dashboard_snapshot(runtime, thread, selected_mode)
                 trace_rows.append(["Graph error", f"{type(exc).__name__}: {str(exc)[:400]}"])
-                yield history, trace_rows, *dashboard, thread
+                yield history, trace_rows, *dashboard, thread, thread
 
         prompt.submit(
             on_submit,
             inputs=[prompt, chat, browser_thread, mode],
-            outputs=[chat, trace, *panels, browser_thread],
+            outputs=[chat, trace, *panels, browser_thread, thread_box],
         ).then(lambda: "", outputs=[prompt])
 
     return demo
@@ -426,4 +492,5 @@ def launch_gradio_app(
 ) -> Any:
     """Open and launch the dashboard; credentials are never UI inputs."""
     app = build_gradio_app(runtime)
+    launch_kwargs.setdefault("css", DASHBOARD_CSS)
     return app.launch(share=share, **launch_kwargs)

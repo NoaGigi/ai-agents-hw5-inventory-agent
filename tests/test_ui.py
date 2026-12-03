@@ -12,8 +12,10 @@ from inventory_agent.ui import (
     conversation_from_state,
     handle_advance_clock,
     handle_reset,
+    load_thread,
     new_thread_id,
     restore_browser_session,
+    start_new_chat,
     turn_config,
 )
 from inventory_agent.service import InventoryService
@@ -162,7 +164,10 @@ def test_reset_handler_uses_human_service_and_returns_fresh_thread_and_panels():
     assert service.reset_calls == ["anomaly"]
     assert thread_id == "inventory-anomaly-run-1"
     assert runtime["state"]["scenario"] == "anomaly"
-    assert "Active Thread ID" in status and thread_id in status
+    assert status.startswith("**Simulated Date:** 2026-03-01")
+    assert "**Budget Left:** $19,875.00 / $20,000.00 USD" in status
+    # The top bar no longer repeats the thread ID or the mode; they have their own controls.
+    assert "Thread" not in status and thread_id not in status and "Mode" not in status
     assert orders[0][0] == "po-1"
     assert inventory[0][0] == "PEN-BLU"
     assert messages[0][1:] == ["WEST", "Delivery remains available."]
@@ -180,11 +185,10 @@ def test_advance_clock_handler_advances_then_receives_and_refreshes_panels():
         "Advanced from 2026-03-01 to 2026-03-03: sold 4 unit(s), "
         "0 unit(s) of demand unmet, received 1 order(s)."
     )
-    assert "Mode:** `replenishment`" in panels[0]
     assert "2026-03-03" in panels[0]
     inventory_row = panels[2][0]
     assert inventory_row[2] == 1 + 10
-    assert inventory_row[6] == "2 (2026-03-02)"
+    assert inventory_row[6] == 2  # sold on March 2, the day before the new date
     assert inventory_row[7] == 0
     with pytest.raises(ValueError, match="integer"):
         handle_advance_clock(runtime, 1.5, "saved-thread")
@@ -247,3 +251,88 @@ def test_gradio_app_builds_with_injected_runtime_without_credentials(monkeypatch
         for target in dep.get("targets", [])
     )
 
+
+
+def test_load_thread_restores_any_saved_conversation_and_validates_input():
+    graph = FakeGraph([HumanMessage(content="Earlier question"), AIMessage(content="Earlier answer")])
+    thread, history = load_thread(graph, "  inventory-budget-run-9  ")
+    assert thread == "inventory-budget-run-9"
+    assert history == [
+        {"role": "user", "content": "Earlier question"},
+        {"role": "assistant", "content": "Earlier answer"},
+    ]
+    assert graph.configs == [turn_config("inventory-budget-run-9")]
+    for bad in ("", "   ", None, "x" * 201):
+        with pytest.raises(ValueError):
+            load_thread(graph, bad)
+
+
+def test_new_chat_creates_a_fresh_thread_without_touching_the_database():
+    service = FakeService()
+    first, second = start_new_chat(), start_new_chat()
+    assert first != second and first.startswith("inventory-ui-")
+    assert first != new_thread_id(service.state())
+    assert service.reset_calls == [] and service.advance_calls == []
+
+
+def test_order_ids_are_shortened_for_display():
+    service = FakeService()
+    service.orders[0]["po_id"] = "0f8fad5b-d9cb-469f-a165-70867728950e"
+    _, panels = handle_reset(_runtime(service), "consolidation")
+    assert panels[1][0][0] == "0f8fad5b…"
+
+
+def test_dashboard_layout_tabs_controls_and_collapsed_trace(monkeypatch):
+    monkeypatch.setattr("gradio.utils.safe_get_lock", asyncio.Lock)
+    monkeypatch.setattr("gradio.utils.safe_get_stop_event", asyncio.Event)
+    monkeypatch.setattr("gradio.queueing.safe_get_lock", asyncio.Lock)
+    gradio_ui = __import__("gradio")
+    app = build_gradio_app(_runtime())
+    blocks = list(app.blocks.values())
+    tabs = [block.label for block in blocks if isinstance(block, gradio_ui.Tab)]
+    assert tabs == ["Live Inventory", "Orders", "Supplier Inbox", "Agent Decisions"]
+    accordions = [block for block in blocks if isinstance(block, gradio_ui.Accordion)]
+    assert [(a.label, a.open) for a in accordions] == [("Under the Hood · Live Trace", False)]
+    buttons = {block.value: block for block in blocks if isinstance(block, gradio_ui.Button)}
+    assert set(buttons) == {"Advance Clock", "Reset", "Load", "New Chat"}
+    assert buttons["Reset"].variant == "stop"
+    thread_box = next(b for b in blocks if isinstance(b, gradio_ui.Textbox) and b.label == "Thread ID")
+    assert thread_box.value == "inventory-consolidation-run-initial"
+    frames = {tuple(b.headers): b for b in blocks if isinstance(b, gradio_ui.Dataframe)}
+    inventory_headers = next(h for h in frames if h[0] == "SKU")
+    assert inventory_headers[-2:] == ("Sold yesterday", "Unmet demand")
+    assert all(len(header) <= 14 for headers in frames for header in headers)
+    assert len(frames) == 5  # four tabs plus the single trace table
+
+
+def test_every_button_handler_returns_values_gradio_can_render(monkeypatch):
+    """Run each click handler through Gradio's own postprocessing (catches bad return types)."""
+    monkeypatch.setattr("gradio.utils.safe_get_lock", asyncio.Lock)
+    monkeypatch.setattr("gradio.utils.safe_get_stop_event", asyncio.Event)
+    monkeypatch.setattr("gradio.queueing.safe_get_lock", asyncio.Lock)
+    gradio_ui = __import__("gradio")
+    graph = FakeGraph([HumanMessage(content="Hi"), AIMessage(content="Hello")])
+    app = build_gradio_app(_runtime(graph=graph))
+    inputs = {
+        "on_load": ["", "analysis"],
+        "on_load_thread": ["inventory-consolidation-run-initial"],
+        "on_new_chat": [],
+        "on_reset": ["anomaly", "analysis"],
+        "on_advance": [2, "inventory-consolidation-run-initial", "replenishment"],
+    }
+    seen = set()
+    for block_fn in app.fns.values():
+        name = getattr(block_fn.fn, "__name__", "")
+        if name not in inputs:
+            continue
+        outputs = block_fn.fn(*inputs[name])
+        outputs = list(outputs) if isinstance(outputs, tuple) else [outputs]
+        assert len(outputs) == len(block_fn.outputs), name
+        for component, value in zip(block_fn.outputs, outputs):
+            if isinstance(value, dict) and value.get("__type__") == "update":
+                value = value.get("value")
+            if isinstance(component, gradio_ui.BrowserState):
+                continue
+            component.postprocess(value)
+        seen.add(name)
+    assert seen == set(inputs)

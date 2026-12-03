@@ -84,7 +84,7 @@ def test_concurrent_budget_enforcement():
 
     try:
         with ThreadPoolExecutor(max_workers=2) as pool:
-            results = list(pool.map(attempt, [("race-toner", "TONER-LASER", 100), ("race-chair", "CHAIR-ERG", 50)]))
+            results = list(pool.map(attempt, ["race-toner", "race-chair"], ["TONER-LASER", "CHAIR-ERG"], [100, 50]))
         assert sum(results) == 1
         with connect() as conn:
             total = conn.execute("SELECT sum(total) FROM inventory.purchase_orders").fetchone()[0]
