@@ -92,3 +92,131 @@ def test_concurrent_budget_enforcement():
     finally:
         with connect() as conn:
             conn.execute("SELECT public.inventory_agent_admin_reset('disruption')")
+
+
+# --- Exercise 6, Task 2: sales continue over time -------------------------------------
+
+PAPER_WEEK = [20, 20, 21, 19, 20, 21, 19]  # seed weekday rule, Sunday March 1 .. Saturday March 7
+
+
+class _PgRpcClient:
+    """Minimal supabase-like client that calls the public RPCs over one psycopg cursor."""
+
+    def __init__(self, cur):
+        self.cur = cur
+
+    def rpc(self, name, args):
+        assert name.startswith("inventory_agent_") and name.isidentifier()
+        cur = self.cur
+        params = ", ".join(f"{key} => %s" for key in args)
+        values = [json.dumps(v) if isinstance(v, (list, dict)) else v for v in args.values()]
+
+        class Query:
+            def execute(self):
+                cur.execute(f"SELECT public.{name}({params})", values)
+                return type("R", (), {"data": cur.fetchone()[0]})()
+        return Query()
+
+
+def _paper_rows(cur, first, last):
+    cur.execute(
+        "SELECT sale_date::text, units, unmet_demand FROM inventory.sales_history "
+        "WHERE sku='PAPER-LETTER' AND sale_date BETWEEN %s AND %s ORDER BY sale_date",
+        (first, last),
+    )
+    return cur.fetchall()
+
+
+def _on_hand(cur, sku="PAPER-LETTER"):
+    cur.execute("SELECT on_hand FROM inventory.stock WHERE sku=%s", (sku,))
+    return cur.fetchone()[0]
+
+
+def test_clock_sells_the_seed_pattern_records_unmet_demand_and_feeds_estimate_demand():
+    from inventory_agent.service import InventoryService
+
+    conn = connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT public.inventory_agent_admin_reset('disruption')")
+        cur.execute("SELECT count(*), max(sale_date)::text FROM inventory.sales_history")
+        assert cur.fetchone() == (2160, "2026-02-28")
+
+        cur.execute("SELECT public.inventory_agent_admin_advance_clock(7)")
+        assert str(cur.fetchone()[0]) == "2026-03-08"
+        cur.execute(
+            "SELECT p.sku, count(h.sale_date) FROM inventory.products p LEFT JOIN inventory.sales_history h "
+            "ON h.sku=p.sku AND h.sale_date BETWEEN '2026-03-01' AND '2026-03-07' GROUP BY p.sku"
+        )
+        assert {count for _, count in cur.fetchall()} == {7}
+        assert [units for _, units, _ in _paper_rows(cur, "2026-03-01", "2026-03-07")] == PAPER_WEEK
+        assert _on_hand(cur) == 160 - sum(PAPER_WEEK) == 20
+
+        cur.execute("SELECT public.inventory_agent_admin_advance_clock(2)")
+        assert _paper_rows(cur, "2026-03-08", "2026-03-09") == [("2026-03-08", 20, 0), ("2026-03-09", 0, 20)]
+        assert _on_hand(cur) == 0
+        cur.execute("SELECT count(*) FROM inventory.stock WHERE on_hand < 0")
+        assert cur.fetchone()[0] == 0
+        cur.execute(
+            "SELECT count(*) FROM inventory.sales_history WHERE sale_date >= '2026-03-01' "
+            "AND units + unmet_demand <> inventory.seed_daily_demand(sku, sale_date)"
+        )
+        assert cur.fetchone()[0] == 0
+
+        demand = InventoryService(_PgRpcClient(cur)).estimate_demand("PAPER-LETTER")
+        assert (demand["window_start"], demand["window_end"]) == ("2025-12-10", "2026-03-09")
+        cur.execute(
+            "SELECT sum(units) FROM inventory.sales_history WHERE sku='PAPER-LETTER' "
+            "AND sale_date BETWEEN '2025-12-10' AND '2026-03-09'"
+        )
+        assert demand["units"] == cur.fetchone()[0]
+        march = _paper_rows(cur, "2026-03-01", "2026-03-09")
+        assert sum(units for _, units, _ in march) == 160  # sold, not demanded: March 9 was unmet
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_delivery_due_on_a_day_is_received_before_that_days_sales():
+    conn = connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT public.inventory_agent_admin_reset('disruption')")
+        cur.execute("SELECT public.inventory_agent_admin_advance_clock(5)")  # sells March 1-5
+        assert _on_hand(cur) == 60
+        cur.execute(
+            "SELECT public.inventory_agent_create_draft('WEST','disruption:WEST',"
+            "'[{\"sku\":\"PAPER-LETTER\",\"quantity\":50}]'::jsonb)"
+        )
+        po = cur.fetchone()[0]
+        cur.execute("SELECT public.inventory_agent_send_order(%s)", (po,))
+        cur.execute("SELECT due_on::text FROM inventory.purchase_orders WHERE po_id=%s", (po,))
+        assert cur.fetchone()[0] == "2026-03-09"
+        cur.execute("SELECT public.inventory_agent_admin_advance_clock(4)")  # March 6-9
+        assert _paper_rows(cur, "2026-03-08", "2026-03-09") == [("2026-03-08", 20, 0), ("2026-03-09", 20, 0)]
+        cur.execute("SELECT status, received_on::text FROM inventory.purchase_orders WHERE po_id=%s", (po,))
+        assert cur.fetchone() == ("received", "2026-03-09")
+        assert _on_hand(cur) == 30
+        cur.execute("SELECT public.inventory_agent_receive_due_orders()")
+        assert cur.fetchone()[0] == 0
+    finally:
+        conn.rollback()
+        conn.close()
+
+
+def test_clock_passes_march_15_and_keeps_the_weekday_pattern():
+    conn = connect()
+    try:
+        cur = conn.cursor()
+        cur.execute("SELECT public.inventory_agent_admin_reset('budget')")
+        cur.execute("SELECT public.inventory_agent_admin_advance_clock(28)")
+        assert str(cur.fetchone()[0]) == "2026-03-29"
+        for first, last in (("2026-03-15", "2026-03-21"), ("2026-03-22", "2026-03-28")):
+            assert [units + unmet for _, units, unmet in _paper_rows(cur, first, last)] == PAPER_WEEK
+        cur.execute("SELECT count(*) FROM inventory.sales_history WHERE sale_date >= '2026-03-01'")
+        assert cur.fetchone()[0] == 12 * 28
+        cur.execute("SELECT count(*) FROM inventory.stock WHERE on_hand < 0")
+        assert cur.fetchone()[0] == 0
+    finally:
+        conn.rollback()
+        conn.close()

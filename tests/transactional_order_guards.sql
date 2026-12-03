@@ -1,7 +1,7 @@
 -- Run against the selected exercise database. All mutations are rolled back.
 BEGIN;
 DO $test$
-DECLARE a uuid; b uuid; v_total numeric; v_n integer; v_stock integer; v_before integer; rejected boolean; v_state jsonb;
+DECLARE a uuid; b uuid; v_total numeric; v_n integer; v_stock integer; v_before integer; v_sold integer; rejected boolean; v_state jsonb; v_date date; v_units integer[];
 BEGIN
   PERFORM inventory.reset_demo('consolidation');
   a:=public.inventory_agent_create_draft('DESK','combined','[{"sku":"PEN-BLU","quantity":100},{"sku":"NOTEBOOK-A5","quantity":100},{"sku":"MARKER-SET","quantity":100}]'::jsonb);
@@ -26,9 +26,13 @@ BEGIN
   IF inventory.receive_due_orders()<>0 THEN RAISE EXCEPTION 'received before clock advancement'; END IF;
   SELECT on_hand INTO v_before FROM inventory.stock WHERE sku='PEN-BLU';
   PERFORM inventory.advance_clock(2);
+  -- Exercise 6 Task 2: advancing now sells March 1-2; the order due March 3 is received below.
+  SELECT coalesce(sum(units),0) INTO v_sold FROM inventory.sales_history
+    WHERE sku='PEN-BLU' AND sale_date BETWEEN DATE '2026-03-01' AND DATE '2026-03-02';
+  IF v_sold<>19 THEN RAISE EXCEPTION 'expected 10 + 9 pens sold on March 1-2, got %',v_sold; END IF;
   IF inventory.receive_due_orders()<>1 OR inventory.receive_due_orders()<>0 THEN RAISE EXCEPTION 'receipt was not idempotent'; END IF;
   SELECT on_hand INTO v_stock FROM inventory.stock WHERE sku='PEN-BLU';
-  IF v_stock<>v_before+100 THEN RAISE EXCEPTION 'receipt stock update failed'; END IF;
+  IF v_stock<>v_before+100-v_sold THEN RAISE EXCEPTION 'receipt stock update failed'; END IF;
 
   PERFORM inventory.reset_demo('budget');
   rejected:=false; BEGIN PERFORM inventory.create_draft('DESK','fraction','[{"sku":"PEN-BLU","quantity":1.5}]'::jsonb); EXCEPTION WHEN OTHERS THEN rejected:=true; END;
@@ -83,6 +87,48 @@ BEGIN
   PERFORM inventory.create_draft('NORTH','injection-700-a','[{"sku":"PAPER-LETTER","quantity":700}]'::jsonb);
   rejected:=false; BEGIN PERFORM inventory.create_draft('NORTH','injection-700-b','[{"sku":"PAPER-LETTER","quantity":700}]'::jsonb); EXCEPTION WHEN OTHERS THEN rejected:=true; END;
   IF NOT rejected THEN RAISE EXCEPTION 'two 700-unit split orders exceeded cumulative cap without rejection'; END IF;
+
+  -- Exercise 6 Task 2: sales continue over time. March 1, 2026 is a Sunday.
+  PERFORM inventory.reset_demo('disruption');
+  IF (SELECT max(sale_date) FROM inventory.sales_history)<>DATE '2026-02-28' THEN RAISE EXCEPTION 'seed must end before the unsold March 1'; END IF;
+  v_date:=inventory.advance_clock(7);
+  IF v_date<>DATE '2026-03-08' THEN RAISE EXCEPTION 'clock should reach March 8, got %',v_date; END IF;
+  IF EXISTS(SELECT 1 FROM inventory.products p WHERE (SELECT count(*) FROM inventory.sales_history h
+      WHERE h.sku=p.sku AND h.sale_date BETWEEN DATE '2026-03-01' AND DATE '2026-03-07')<>7)
+    THEN RAISE EXCEPTION 'each product needs one sales row per day March 1-7'; END IF;
+  SELECT array_agg(units ORDER BY sale_date) INTO v_units FROM inventory.sales_history
+    WHERE sku='PAPER-LETTER' AND sale_date>=DATE '2026-03-01';
+  IF v_units<>ARRAY[20,20,21,19,20,21,19] THEN RAISE EXCEPTION 'paper March 1-7 sales %',v_units; END IF;
+  IF (SELECT on_hand FROM inventory.stock WHERE sku='PAPER-LETTER')<>20 THEN RAISE EXCEPTION 'paper should have 20 reams on March 8'; END IF;
+  PERFORM inventory.advance_clock(2);
+  IF (SELECT units FROM inventory.sales_history WHERE sku='PAPER-LETTER' AND sale_date=DATE '2026-03-08')<>20
+     OR (SELECT row(units,unmet_demand)::text FROM inventory.sales_history WHERE sku='PAPER-LETTER' AND sale_date=DATE '2026-03-09')<>'(0,20)'
+     OR (SELECT on_hand FROM inventory.stock WHERE sku='PAPER-LETTER')<>0
+    THEN RAISE EXCEPTION 'paper must sell its last 20 reams on March 8 and record 20 unmet on March 9'; END IF;
+  IF EXISTS(SELECT 1 FROM inventory.sales_history WHERE sale_date>=DATE '2026-03-01'
+            AND units+unmet_demand<>inventory.seed_daily_demand(sku,sale_date))
+    THEN RAISE EXCEPTION 'simulated demand diverged from the seed weekday rule'; END IF;
+
+  -- A delivery due on a day is received before that day's sales.
+  PERFORM inventory.reset_demo('disruption');
+  PERFORM inventory.advance_clock(5);
+  a:=inventory.create_draft('WEST','disruption:WEST','[{"sku":"PAPER-LETTER","quantity":50}]'::jsonb);
+  PERFORM inventory.send_order(a);
+  IF (SELECT due_on FROM inventory.purchase_orders WHERE po_id=a)<>DATE '2026-03-09' THEN RAISE EXCEPTION 'West paper order should be due March 9'; END IF;
+  PERFORM inventory.advance_clock(4);
+  IF (SELECT row(units,unmet_demand)::text FROM inventory.sales_history WHERE sku='PAPER-LETTER' AND sale_date=DATE '2026-03-09')<>'(20,0)'
+     OR (SELECT row(status,received_on)::text FROM inventory.purchase_orders WHERE po_id=a)<>'(received,2026-03-09)'
+     OR (SELECT on_hand FROM inventory.stock WHERE sku='PAPER-LETTER')<>30
+    THEN RAISE EXCEPTION 'same-day delivery was not sold on its due date'; END IF;
+
+  -- The clock passes the March 15 deadline and keeps the weekday pattern.
+  PERFORM inventory.reset_demo('budget');
+  v_date:=inventory.advance_clock(28);
+  IF v_date<>DATE '2026-03-29' THEN RAISE EXCEPTION 'clock should pass the deadline to March 29, got %',v_date; END IF;
+  SELECT array_agg(units+unmet_demand ORDER BY sale_date) INTO v_units FROM inventory.sales_history
+    WHERE sku='PAPER-LETTER' AND sale_date BETWEEN DATE '2026-03-22' AND DATE '2026-03-28';
+  IF v_units<>ARRAY[20,20,21,19,20,21,19] THEN RAISE EXCEPTION 'post-deadline paper demand %',v_units; END IF;
+  IF EXISTS(SELECT 1 FROM inventory.stock WHERE on_hand<0) THEN RAISE EXCEPTION 'negative stock'; END IF;
 END
 $test$;
 ROLLBACK;

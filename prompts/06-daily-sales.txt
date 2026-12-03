@@ -1,0 +1,19 @@
+Follow our existing seed's weekday sales rule so future sales remain 100% consistent with the historical 90-day data in the database. Also align the existing `predict_stockout` logic in `inventory_agent/service.py` with the day-counting rule ("the clock's date means today, not sold yet").
+
+Implement Exercise 6 — Task 2 ("Sales continue over time") in full:
+1. Save this exact prompt text into `prompts/06-daily-sales.txt`.
+2. Create a new database migration in `migrations/` (and update the Python service/DB layer accordingly) that:
+   - Removes/lifts the March 15 `cannot advance beyond deadline` restriction in the database `advance_clock` RPC so the simulated clock can advance past March 15 without error (which currently fails in notebook cell 11 when calling `advance_clock(30)`).
+   - Simulates each day `d` in `[A, B - 1]` in chronological order when advancing the clock from day `A` to day `B`:
+     * First, receive any purchase orders due on day `d` (`receive_due`) so deliveries due on day `d` can be sold that same day.
+     * Next, for every product, compute day `d`'s demand using the seed's existing weekday rule (continuing past March 15 on the same pattern), record the daily sales row for day `d`, decrement on-hand stock without ever going below `0`, and record any shortfall as `unmet_demand`.
+     * Ensure `estimate_demand` on any date uses the preceding 90 days including these newly generated daily sales rows.
+3. Update `inventory_agent/service.py` (including `advance_clock`, `receive_due`, `estimate_demand`, and `predict_stockout`) and ensure the Gradio UI (`inventory_agent/ui.py`) reflects the updated stock, sales/unmet demand, and clock behavior seamlessly.
+4. Update any older tests and demo scripts/notebook cells (including cell 11 in `scripts/build_stage4_notebook.mjs`) that assumed advancing the clock sells nothing or hit the old March 15 deadline, and clearly document which ones changed and why in the notebook/run log.
+5. Add comprehensive unit and integration tests covering:
+   - Advancing from March 1 to March 8 with no orders (7 daily sales rows per product, exact seed weekday amounts, leaving expected stock on March 8).
+   - Advancing to March 10 (stock hits 0 and never goes negative; remaining demand recorded as `unmet_demand`).
+   - Same-day delivery arriving before that day's sales so it can be sold on the due date.
+   - Advancing past March 15 continuing on the exact same weekday pattern.
+   - `estimate_demand` on March 10 incorporating the new March 1–9 sales rows in its 90-day window.
+6. Regenerate and validate `notebooks/inventory-agent-ex6.ipynb` via `node scripts/build_stage4_notebook.mjs`, run `.venv\Scripts\python.exe -m pytest -q` until all tests pass, and commit & push the Task 2 changes cleanly to git. Do not start Task 3 yet.

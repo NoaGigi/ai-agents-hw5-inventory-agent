@@ -24,7 +24,8 @@ MODE_CHOICES = ("analysis", "replenishment")
 DEMO_BUDGET_CAP = Decimal("20000.00")
 ORDER_HEADERS = ("PO ID", "Supplier", "Status", "Due date", "Total cost")
 INVENTORY_HEADERS = (
-    "SKU", "Product", "On hand", "Reorder point", "Safety stock", "Incoming due dates"
+    "SKU", "Product", "On hand", "Reorder point", "Safety stock", "Incoming due dates",
+    "Sold yesterday", "Unmet demand (simulated)",
 )
 MESSAGE_HEADERS = ("Simulated date (as-of)", "Supplier", "Message")
 TRACE_HEADERS = ("Event", "Details")
@@ -190,15 +191,21 @@ def dashboard_snapshot(
         if product.get("sku") not in active:
             continue
         sku = product["sku"]
-        daily = [int(row.get("units", 0)) for row in product.get("daily_sales", []) or []][-90:]
+        sales = list(product.get("daily_sales", []) or [])
+        # History runs through yesterday (today is not yet sold), so the last 90 rows are
+        # the same 90-day window estimate_demand uses.
+        daily = [int(row.get("units", 0)) for row in sales][-90:]
         average = Decimal(sum(daily)) / Decimal(90)
         offers = offers_by_sku.get(sku, [])
         lead_days = min((int(item["lead_time_days"]) for item in offers), default=0)
         safety = int(product.get("safety_stock", 0))
         reorder = (average * lead_days + Decimal(safety)).quantize(Decimal("0.01"))
+        last = sales[-1] if sales else {}
+        sold_yesterday = f"{int(last.get('units', 0))} ({last.get('date', '—')})" if last else "—"
+        unmet = sum(int(row.get("unmet_demand", 0) or 0) for row in sales)
         inventory_rows.append([
             sku, product.get("name", ""), int(product.get("on_hand", 0)), str(reorder), safety,
-            ", ".join(sorted(incoming.get(sku, set()))) or "—",
+            ", ".join(sorted(incoming.get(sku, set()))) or "—", sold_yesterday, unmet,
         ])
 
     message_rows = [
@@ -238,17 +245,46 @@ def handle_reset(
 def handle_advance_clock(
     runtime: dict[str, Any], days: int | float | None, thread_id: str, mode: str = "analysis"
 ) -> tuple[str, tuple[str, list[list[Any]], list[list[Any]], list[list[Any]], list[list[Any]]]]:
-    """Human-only clock advancement followed by idempotent receipt processing."""
+    """Human-only clock advancement: each passed day receives deliveries, then sells.
+
+    The database sells the days from the old date up to the day before the new date;
+    receive_due then takes in deliveries due on the new date (before its sales).
+    """
     if isinstance(days, bool) or not isinstance(days, (int, float)) or not float(days).is_integer() or days < 1:
         raise ValueError("days must be an integer of at least 1")
     if days > 90:
         raise ValueError("days cannot exceed 90")
     service = runtime["service"]
+    before = service.state()
+    old_date = str(before["simulated_date"])
+    received_before = _received_order_ids(service)
     new_date = service.advance_clock(int(days))
-    received = service.receive_due()
-    runtime["state"] = service.state()
+    service.receive_due()
+    state = service.state()
+    runtime["state"] = state
+    received = len(_received_order_ids(service) - received_before)
+    sold, unmet = _sales_between(state, old_date, str(new_date))
     _assert_human_controls_are_not_tools(runtime.get("tools", []))
-    return f"Advanced to {new_date}; received {received} due order(s).", dashboard_snapshot(runtime, thread_id, mode)
+    message = (
+        f"Advanced from {old_date} to {new_date}: sold {sold} unit(s), "
+        f"{unmet} unit(s) of demand unmet, received {received} order(s)."
+    )
+    return message, dashboard_snapshot(runtime, thread_id, mode)
+
+
+def _received_order_ids(service: Any) -> set[str]:
+    return {str(order.get("po_id")) for order in service._run_orders() if order.get("status") == "received"}
+
+
+def _sales_between(state: Mapping[str, Any], start: str, end: str) -> tuple[int, int]:
+    """Total sold and unmet units for simulated days start <= date < end (ISO dates)."""
+    sold = unmet = 0
+    for product in state.get("products", []) or []:
+        for row in product.get("daily_sales", []) or []:
+            if start <= str(row.get("date", "")) < end:
+                sold += int(row.get("units", 0) or 0)
+                unmet += int(row.get("unmet_demand", 0) or 0)
+    return sold, unmet
 
 
 def _event_trace(update: Mapping[str, Any]) -> list[list[str]]:
@@ -286,7 +322,10 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
             mode = gr.Radio(choices=list(MODE_CHOICES), value="analysis", label="Mode")
             scenario = gr.Dropdown(choices=list(SCENARIOS), value=initial["scenario"], label="Reset scenario")
             reset_button = gr.Button("Reset Scenario", variant="stop")
-            days = gr.Number(value=1, label="Days", minimum=1, maximum=90, precision=0, step=1)
+            days = gr.Number(
+                value=1, label="Days (each day: deliveries arrive, then sales)",
+                minimum=1, maximum=90, precision=0, step=1,
+            )
             advance_button = gr.Button("Advance Clock")
         notice = gr.Markdown(visible=False)
         with gr.Row():

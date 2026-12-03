@@ -1,0 +1,32 @@
+# Exercise 6 run log
+
+## Task 2 — Sales continue over time
+
+Prompt: `prompts/06-daily-sales.txt`. Migration: `migrations/20261203120000_inventory_agent_daily_sales_simulation.sql`.
+
+### Behavior
+
+- Day convention: the simulated date is "today, not yet sold". Advancing from day A to day B simulates days A … B − 1. Each day, sent orders due that day are received first, then every active product sells `inventory.seed_daily_demand(sku, day)`, which is the seed's existing weekday rule. Sales are capped at stock on hand, so stock never goes negative, and the shortfall goes into `sales_history.unmet_demand`.
+- The `cannot advance beyond deadline` check was removed from `advance_clock`. `create_draft` still rejects orders whose delivery would land after March 15, so no new orders can be drafted near or after the deadline. That horizon question is left for a later task.
+- The seed history now covers the 180 days ending February 28 (2,160 rows). Before, it also included a March 1 row, which contradicted "March 1 is not yet sold". The migration re-seeds the live demo in its current scenario and checks that every non-annotated seed row equals `seed_daily_demand`.
+- Paper under this seed, Sunday March 1 to Saturday March 7: 20, 20, 21, 19, 20, 21, 19 = 140 reams, which leaves 20 reams on March 8. March 8 sells those 20 and March 9 records 20 unmet. The exercise PDF quotes different daily numbers (20, 22, 20, 20, 22, 24, 12; 22 unmet on March 9). Those come from the reference solution's seed. We decided to follow our own seed so new sales match the existing history.
+- `estimate_demand` now averages the 90 days before the simulated date (`today − 90 … today − 1`) instead of `today − 89 … today`. It counts units sold, not unmet demand.
+- `predict_stockout` reports the first day whose projected demand cannot be fully met from that morning's stock, after that day's deliveries. An uncommitted change had reported the day the stock reached exactly zero. With 20 reams and 20 demanded, that gave March 8 instead of March 9, so it was replaced.
+- Gradio UI: the Advance Clock notice reports units sold, unmet demand and orders received over the whole advanced range. The Live Inventory panel adds "Sold yesterday" and "Unmet demand (simulated)".
+
+### Tests and demonstrations changed, and why
+
+| Changed | Why |
+| --- | --- |
+| Notebook cell 11 (`scripts/build_stage4_notebook.mjs`) | It advanced 30 days and expected stock to be exactly 100 higher per SKU. That assumed the clock sold nothing, and it failed with `cannot advance beyond deadline`. It now advances 2 days so the Desk order due March 3 is still received by `receive_due`, expects `before + 100 − units sold March 1–2`, then advances 14 more days to March 17 to show the clock passing the deadline with one sales row per product per day. |
+| `tests/transactional_order_guards.sql` receipt check | It expected PEN-BLU stock = before + 100 after `advance_clock(2)`. Pens now sell 10 + 9 on March 1–2, so it expects before + 100 − 19. Task 2 checks were added to the same script. |
+| `tests/test_ui.py` fake service and clock-handler test | The fake clock returned a fixed date and sold nothing. It now simulates days (receive, then sell 2 a day), and the tests assert the new notice and inventory columns. |
+| Stage 3 notebook clock/receipt notes (`scripts/build_colab_notebook.mjs`) | The text said the clock "advances the date only". |
+
+Unchanged but re-checked: `test_scheduled_receipt_applies_at_start_of_due_day` still expects March 8 under the new stockout rule (1 unit left that morning, about 2 demanded). The integration test `advance_clock(4)` for the toner order is still valid because the order is due on the new date and is received by `receive_due`.
+
+### Verification
+
+- `.venv\Scripts\python.exe -m pytest -q`: 44 passed, 5 skipped. The skipped tests need PostgreSQL and run only with `TEST_DATABASE_URL`.
+- Both notebook builders' validation passed. All code cells parse, and the inline offline pytest cell passed its 5 tests.
+- **Outstanding:** the migration and the PostgreSQL checks (`tests/test_inventory_integration.py` Task 2 tests and `tests/transactional_order_guards.sql`) have not been run against a database yet, and the migration has not been applied to the Supabase project.

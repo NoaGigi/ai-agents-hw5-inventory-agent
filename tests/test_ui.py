@@ -1,4 +1,5 @@
 import asyncio
+from datetime import date, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -57,28 +58,52 @@ class FakeService:
         self.reset_calls = []
         self.advance_calls = []
         self.receive_calls = 0
-
-    def state(self):
-        return self.current
-
-    def _run_orders(self):
-        return [{
+        self.orders = [{
             "po_id": "po-1", "supplier_code": "WEST", "status": "sent",
             "due_on": "2026-03-03", "total": "25.00",
             "lines": [{"sku": "PEN-BLU", "quantity": 10}],
         }]
 
+    def state(self):
+        return self.current
+
+    def _run_orders(self):
+        return self.orders
+
     def reset_scenario(self, scenario):
         self.reset_calls.append(scenario)
         self.current = dict(self.current, scenario=scenario, run_id=f"run-{len(self.reset_calls)}")
 
+    def _receive_by(self, day):
+        received = 0
+        for order in self.orders:
+            if order["status"] == "sent" and order["due_on"] <= day:
+                for line in order["lines"]:
+                    product = next(p for p in self.current["products"] if p["sku"] == line["sku"])
+                    product["on_hand"] += line["quantity"]
+                order["status"] = "received"
+                received += 1
+        return received
+
     def advance_clock(self, days):
+        # Mirrors the database rule: each passed day receives, then sells 2 units/day.
         self.advance_calls.append(days)
-        return "2026-03-02"
+        day = date.fromisoformat(self.current["simulated_date"])
+        for _ in range(days):
+            self._receive_by(day.isoformat())
+            for product in self.current["products"]:
+                sold = min(product["on_hand"], 2)
+                product["on_hand"] -= sold
+                product["daily_sales"].append(
+                    {"date": day.isoformat(), "units": sold, "unmet_demand": 2 - sold}
+                )
+            day += timedelta(days=1)
+        self.current["simulated_date"] = day.isoformat()
+        return day.isoformat()
 
     def receive_due(self):
         self.receive_calls += 1
-        return 1
+        return self._receive_by(self.current["simulated_date"])
 
 
 def _runtime(service=None, graph=None, tools=None):
@@ -150,10 +175,39 @@ def test_advance_clock_handler_advances_then_receives_and_refreshes_panels():
     notice, panels = handle_advance_clock(runtime, 2, "saved-thread", "replenishment")
     assert service.advance_calls == [2]
     assert service.receive_calls == 1
-    assert "2026-03-02" in notice and "received 1" in notice
+    # March 1-2 sell 2 + 2 of the 5 pens; the order due March 3 arrives via receive_due.
+    assert notice == (
+        "Advanced from 2026-03-01 to 2026-03-03: sold 4 unit(s), "
+        "0 unit(s) of demand unmet, received 1 order(s)."
+    )
     assert "Mode:** `replenishment`" in panels[0]
+    assert "2026-03-03" in panels[0]
+    inventory_row = panels[2][0]
+    assert inventory_row[2] == 1 + 10
+    assert inventory_row[6] == "2 (2026-03-02)"
+    assert inventory_row[7] == 0
     with pytest.raises(ValueError, match="integer"):
         handle_advance_clock(runtime, 1.5, "saved-thread")
+
+
+def test_advance_clock_handler_reports_unmet_demand_and_receipts_inside_the_range():
+    service = FakeService()
+    runtime = _runtime(service)
+    notice, panels = handle_advance_clock(runtime, 6, "saved-thread")
+    # Mar 1-2 sell 4 (1 left); Mar 3 receives 10 before selling; Mar 3-6 sell 8 (3 left).
+    assert notice == (
+        "Advanced from 2026-03-01 to 2026-03-07: sold 12 unit(s), "
+        "0 unit(s) of demand unmet, received 1 order(s)."
+    )
+    notice, panels = handle_advance_clock(runtime, 3, "saved-thread")
+    # Mar 7 sells 2 (1 left), Mar 8 sells 1 with 1 unmet, Mar 9 sells 0 with 2 unmet.
+    assert notice == (
+        "Advanced from 2026-03-07 to 2026-03-10: sold 3 unit(s), "
+        "3 unit(s) of demand unmet, received 0 order(s)."
+    )
+    inventory_row = panels[2][0]
+    assert inventory_row[2] == 0
+    assert inventory_row[7] == 3
 
 
 def test_reset_and_clock_controls_are_not_bound_to_model_tools():
