@@ -1,0 +1,19 @@
+Prompts from 2026-12-06, in order. Each is quoted exactly as sent.
+
+--- Supabase migration (after prompts/05c-notebook-output-cleanup.txt, item 2) ---
+
+Connect Supabase
+
+Use Supabase for this
+
+Yes, apply it
+
+--- Send button, notebook rerun fix and documentation audit ---
+
+Good catch during browser testing: in `inventory_agent/ui.py`, the chat `Message` input box (`lines=2`) currently has no `Send` button next to it, so pressing Enter inserts a newline instead of submitting the message!
+Please fix this and also make sure all prompt/documentation files are fully up to date:
+1. Add a primary `Send` button right next to the `Message` textbox in a compact horizontal `gr.Row` (with `scale=5` on the textbox and `scale=1` on the `Send` button), AND keep `.submit(...)` wired on the textbox so both clicking `Send` and pressing Enter submit the user message cleanly.
+2. Add a test in `tests/test_ui.py` verifying that the `Send` button exists and submits a message.
+3. Also fix the rerun issue in notebook cell 7 (`scripts/build_stage3_notebook.mjs` and `notebooks/inventory-agent-ex6.ipynb`) by adding `sys.modules.pop("test_stage4_offline_unit", None)` right before and in a `finally:` block after `pytest.main(...)` so rerunning the cell in the same Colab session never raises `import file mismatch`.
+4. Audit `prompts/`, `reports/ex6-run-log.md`, and `README.md` to check what prompt logs or documentation files were not updated today: save/update the prompt files in `prompts/` (e.g., `prompts/05b-gradio-ui-cleanup.txt` and `prompts/06b-ui-send-and-notebook-fixes.txt` with today's fixes and Supabase migration verification), update `reports/ex6-run-log.md` and `README.md` if any recent changes are missing, and list what was updated.
+5. Regenerate both notebooks (`node scripts/build_stage3_notebook.mjs` then `node scripts/build_stage4_notebook.mjs`), run `.venv\Scripts\python.exe -m pytest -q`, and commit & push cleanly to GitHub.

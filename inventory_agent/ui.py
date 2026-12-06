@@ -371,7 +371,12 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
                     load_button = gr.Button("Load", size="sm", scale=1, min_width=70)
                     new_chat_button = gr.Button("New Chat", size="sm", scale=1, min_width=90)
                 chat = gr.Chatbot(label="Conversation", height=500, buttons=["copy_all"])
-                prompt = gr.Textbox(label="Message", placeholder="Ask about inventory, suppliers, or request replenishment…", lines=2)
+                with gr.Row(equal_height=True, elem_classes="compact-row"):
+                    # lines=1 so Enter submits (a multi-line box would insert a newline instead);
+                    # max_lines lets a long message grow the box.
+                    prompt = gr.Textbox(label="Message", placeholder="Ask about inventory, suppliers, or request replenishment…",
+                                        lines=1, max_lines=6, scale=5)
+                    send_button = gr.Button("Send", variant="primary", scale=1, min_width=80)
             with gr.Column(scale=7, min_width=420):
                 with gr.Tabs():
                     with gr.Tab("Live Inventory"):
@@ -475,8 +480,10 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
                 trace_rows.append(["Graph error", f"{type(exc).__name__}: {str(exc)[:400]}"])
                 yield history, trace_rows, *dashboard, thread, thread
 
-        prompt.submit(
-            on_submit,
+        # Enter in the textbox and the Send button run the same turn, then clear the box.
+        gr.on(
+            triggers=[prompt.submit, send_button.click],
+            fn=on_submit,
             inputs=[prompt, chat, browser_thread, mode],
             outputs=[chat, trace, *panels, browser_thread, thread_box],
         ).then(lambda: "", outputs=[prompt])

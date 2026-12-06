@@ -31,7 +31,7 @@ Unchanged but re-checked: `test_scheduled_receipt_applies_at_start_of_due_day` s
 - Both notebook builders' validation passed. All code cells parse, and the inline offline pytest cell passed its 5 tests.
 - PostgreSQL verification (2026-12-03): all 12 migrations were applied in order to a throwaway local PostgreSQL 16.2 database (`pgserver` 0.1.4 binaries, Supabase roles `anon`, `authenticated` and `service_role` with `BYPASSRLS`). The new migration's built-in checks passed (2,160 seed rows ending February 28; `seed_daily_demand` reproduces every non-annotated seed row). `tests/transactional_order_guards.sql` passed, including its Task 2 block. With `TEST_DATABASE_URL` set, `pytest -q` reported 54 passed. `service_role` can run the full clock path, and `anon` is denied.
 - Fixed while running the PostgreSQL tests: `test_concurrent_budget_enforcement` had never run before. It passed each `(key, sku, qty)` tuple to `pool.map` as a single argument; it now passes three argument lists.
-- **Outstanding:** the migration has not been applied to the Supabase project.
+- Applied to the Supabase project on 2026-12-06; see "Supabase migration" below.
 
 To repeat the database run on Windows, the PostgreSQL binaries must sit in an ASCII-only folder. With the Hebrew project path or username, `initdb` fails with `invalid byte sequence for encoding "UTF8"`. Copy `.venv/Lib/site-packages/pgserver/pginstall` to a folder such as `C:\Users\Public\...`, run `initdb`/`pg_ctl` from there, create the three Supabase roles, apply `migrations/*.sql` in order, then set `TEST_DATABASE_URL`.
 
@@ -54,3 +54,21 @@ Prompt: `prompts/05c-notebook-output-cleanup.txt`. The Stage 3 builder is `scrip
 - The Exercise 6 scenario cells print `scenario_report(result)`: the tool-call sequence, checks passed and any that failed, key metrics (for the anomaly: excluded sale, demand units and average per day before → after, and EOQ per supplier before → after), orders after the turn, and the logged decision ID. The section 8 summary prints one line per scenario. Full traces stay in `STAGE4_RESULTS[name]`.
 - The Stage 3 outcome-check cell prints one line per SKU and per order instead of a nested dict.
 - Tests: `tests/test_notebook_output.py`.
+
+## Supabase migration (2026-12-06)
+
+Prompts: `prompts/06b-ui-send-and-notebook-fixes.txt` (first section).
+
+- Applied through the Supabase connector to **club-chatbot** (`fosltkglzeutsegrcgfx`), the account's only project; the inventory demo lives in its `inventory` schema. Before applying, the project had the 11 earlier migrations, scenario `anomaly` on March 1, 0 purchase orders and 0 logged decisions, so the re-seed removed no work.
+- The SQL was the repository file without its own `BEGIN;`/`COMMIT;` lines, because the connector runs each migration in a transaction. Supabase recorded it as version `20261206121648` (`inventory_agent_daily_sales_simulation`); the repository file keeps `20261203120000`, which `tests/test_daily_sales.py` reads by name. A Supabase CLI push of `migrations/` would treat that file as unapplied.
+- The migration's own checks passed. Read-only checks afterwards: 2,160 sales rows from 2025-09-02 to 2026-02-28; 0 non-annotated rows differ from `seed_daily_demand`; `unmet_demand` is an integer column defaulting to 0; `get_state` returns `unmet_demand`; `advance_clock` has no deadline check; `anon` and `authenticated` cannot execute `seed_daily_demand`, `_receive_orders_due_by` or the clock RPC, and `service_role` can. The demo is `anomaly` on March 1 with a new run `fbd64506…`, so the UI starts a new thread; the old thread stays in the checkpointer.
+- The clock was not advanced on the live project; daily sales were verified on the local PostgreSQL database.
+
+## Send button and notebook pytest rerun
+
+Prompt: `prompts/06b-ui-send-and-notebook-fixes.txt` (second section).
+
+- The Message box was `lines=2`. A multi-line Gradio textbox inserts a newline on Enter, so pressing Enter never sent the message and there was no button. It is now `lines=1, max_lines=6` (Enter submits; the box grows for long text) with `scale=5`, next to a primary `Send` button (`scale=1`) in one row. `gr.on(triggers=[prompt.submit, send_button.click], ...)` runs the same turn for both, then clears the box.
+- Checked in a browser with the fake service and a fake streaming graph: Enter sent "Enter test" and Send sent "Button test"; each got the fake reply and the box was cleared.
+- Test: `test_send_button_and_enter_submit_the_message_then_clear_the_box` checks the layout, that one handler is bound to both triggers, that a message reaches the graph with the active thread/mode/scenario, that its outputs pass Gradio postprocessing, and the clearing step.
+- Offline pytest cell in the Exercise 6 notebook (source: `scripts/stage4_pytest_cell.py`, inlined by `scripts/build_stage4_notebook.mjs`; the Stage 3 builder has no pytest cell): each run writes the test module to a new temp folder, so a rerun found the previous `test_stage4_offline_unit` in `sys.modules` and raised `import file mismatch`. The cell now pops it before `pytest.main(...)` and again in a `finally:` block, together with its helper module, and runs pytest with `-p no:cacheprovider`.

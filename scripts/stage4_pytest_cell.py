@@ -111,8 +111,14 @@ def test_zero_demand_has_no_stockout():
 with tempfile.TemporaryDirectory() as _pytest_dir:
     _pytest_file = Path(_pytest_dir) / "test_stage4_offline_unit.py"
     _pytest_file.write_text(_test_source, encoding="utf-8")
-    PYTEST_RESULT = pytest.main(["-q", str(_pytest_file)])
+    # Each run writes the test module to a new temp folder. Drop any module cached by an
+    # earlier run of this cell, or pytest raises "import file mismatch" on a rerun.
+    sys.modules.pop("test_stage4_offline_unit", None)
+    try:
+        PYTEST_RESULT = pytest.main(["-q", "-p", "no:cacheprovider", str(_pytest_file)])
+    finally:
+        sys.modules.pop("test_stage4_offline_unit", None)
+        sys.modules.pop(_stage4_test_api.__name__, None)
 assert PYTEST_RESULT == pytest.ExitCode.OK
 assert set(_STAGE4_RPC_CALLS).issubset({"inventory_agent_get_state", "inventory_agent_get_open_orders"})
-sys.modules.pop(_stage4_test_api.__name__, None)
 print("Offline pytest passed; all database calls used the fake read-only client and no model was called.")

@@ -294,8 +294,9 @@ def test_dashboard_layout_tabs_controls_and_collapsed_trace(monkeypatch):
     accordions = [block for block in blocks if isinstance(block, gradio_ui.Accordion)]
     assert [(a.label, a.open) for a in accordions] == [("Under the Hood · Live Trace", False)]
     buttons = {block.value: block for block in blocks if isinstance(block, gradio_ui.Button)}
-    assert set(buttons) == {"Advance Clock", "Reset", "Load", "New Chat"}
+    assert set(buttons) == {"Advance Clock", "Reset", "Load", "New Chat", "Send"}
     assert buttons["Reset"].variant == "stop"
+    assert buttons["Send"].variant == "primary"
     thread_box = next(b for b in blocks if isinstance(b, gradio_ui.Textbox) and b.label == "Thread ID")
     assert thread_box.value == "inventory-consolidation-run-initial"
     frames = {tuple(b.headers): b for b in blocks if isinstance(b, gradio_ui.Dataframe)}
@@ -336,3 +337,49 @@ def test_every_button_handler_returns_values_gradio_can_render(monkeypatch):
             component.postprocess(value)
         seen.add(name)
     assert seen == set(inputs)
+
+
+class StreamingGraph(FakeGraph):
+    """Fake graph whose stream() answers one message and records the turn config."""
+
+    def __init__(self):
+        super().__init__()
+        self.turns = []
+
+    def stream(self, payload, config, stream_mode):
+        self.turns.append((payload["messages"][0].content, config["configurable"]))
+        yield {"agent": {"messages": [AIMessage(content="Pens are fine for now.")]}}
+
+
+def test_send_button_and_enter_submit_the_message_then_clear_the_box(monkeypatch):
+    monkeypatch.setattr("gradio.utils.safe_get_lock", asyncio.Lock)
+    monkeypatch.setattr("gradio.utils.safe_get_stop_event", asyncio.Event)
+    monkeypatch.setattr("gradio.queueing.safe_get_lock", asyncio.Lock)
+    gradio_ui = __import__("gradio")
+    graph = StreamingGraph()
+    app = build_gradio_app(_runtime(graph=graph))
+    blocks = list(app.blocks.values())
+    prompt = next(b for b in blocks if isinstance(b, gradio_ui.Textbox) and b.label == "Message")
+    send = next(b for b in blocks if isinstance(b, gradio_ui.Button) and b.value == "Send")
+    # Single-row box (Enter submits rather than adding a newline) that can grow, with Send beside it.
+    assert (prompt.lines, prompt.max_lines, prompt.scale, send.scale) == (1, 6, 5, 1)
+
+    submit_fn = next(fn for fn in app.fns.values() if getattr(fn.fn, "__name__", "") == "on_submit")
+    assert {(prompt._id, "submit"), (send._id, "click")} <= set(submit_fn.targets)
+    assert submit_fn.inputs[0] is prompt
+
+    thread = "inventory-consolidation-run-initial"
+    updates = list(submit_fn.fn("  How many pens are left?  ", [], thread, "analysis"))
+    history, trace, *rest = updates[-1]
+    assert history == [{"role": "user", "content": "How many pens are left?"},
+                       {"role": "assistant", "content": "Pens are fine for now."}]
+    assert graph.turns == [("How many pens are left?",
+                            {"thread_id": thread, "order_mode": "analysis", "scenario": "consolidation"})]
+    assert rest[-2:] == [thread, thread]
+    for component, value in zip(submit_fn.outputs, updates[-1]):
+        if not isinstance(component, gradio_ui.BrowserState):
+            component.postprocess(value)
+
+    # The chained step after the turn clears the Message box.
+    clear_fn = next(fn for fn in app.fns.values() if fn.outputs == [prompt] and not fn.inputs)
+    assert clear_fn.fn() == ""
