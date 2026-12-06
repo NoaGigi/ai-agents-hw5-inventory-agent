@@ -104,3 +104,31 @@ Prompt: `prompts/07-random-supplier-messages.txt`. Migration: `migrations/202612
 
 - Local PostgreSQL 16.2 (pgserver binaries in `C:\Users\Public\claude-pgtest`, Supabase roles, `service_role` with `BYPASSRLS`): all 13 migrations applied in order, the migration's self-checks passed, `tests/transactional_order_guards.sql` passed, and `pytest -q` with `TEST_DATABASE_URL` reported 80 passed (71 passed, 9 skipped without it). As `service_role`, a seeded reset and a one-day advance worked; `anon` and `authenticated` were denied. The folder was deleted afterwards.
 - Supabase `club-chatbot`: applied as version `20261206131102` (`inventory_agent_random_supplier_messages`), without the file's `BEGIN;`/`COMMIT;`. The migration does not reset, so the live run was kept: `consolidation` on March 17, run `9c5e09c9…`, 1 order, 5 fixture messages, now with seed 20260301. Days already passed before the migration have no simulated messages. Read-only checks: the generator's output for the default seed (15 messages in March) and for seed 2111 on March 1 matches the Python copy exactly (compared by MD5 of each text); `get_state` returns the seed, 18 offers with `master_lead_time_days` and the new message fields; `advance_clock` generates messages; `anon`/`authenticated` cannot execute the new functions or `get_state`, and `service_role` can. The clock was not advanced on the live project.
+
+## Task 4 — Orders count from the day they arrive (2026-12-06)
+
+Prompt: `prompts/08-orders-count-on-arrival.txt`. No migration: the change is in the Python tools.
+
+### Before
+
+On seed-faithful paper data (`tests/task4_fixtures.py`), the old code reproduced both faults in the exercise text: with 80 reams on hand and 200 due March 12, `reorder_point(PAPER-LETTER, WEST)` reported an inventory position of 280 and no reorder, although paper runs out March 5; with 160 reams, 200 due March 12 and $300 left, `plan_orders` proposed 1 ream from North and gave no warning. With nothing on order, the disruption plan was 160 reams from West for $896.00.
+
+### Changes (`inventory_agent/service.py`)
+
+- `_receipts(sku, today)`: sent-order quantities by arrival day (past-due orders arrive no earlier than today), now shared by `predict_stockout`, `reorder_point` and `plan_orders`.
+- `reorder_point`: the position counts sent orders due before today + lead time; later ones are listed in `on_order_after_window`. A stockout inside that window (`stockout_in_window`) also sets `reorder_needed`.
+- `plan_orders`: `needed_quantity` keeps stock at or above safety stock at the end of every day from the new order's arrival up to the deadline, and on the deadline, counting each sent order from its arrival day and ignoring orders due after the deadline. With nothing on order it equals the old formula. Lines carry `needed_quantity` and `arrives_on`; `warnings` lists shortfalls (budget or trusted cap) and days no order placed today can reach.
+- System prompt (`agent_app.py`): state each `plan_orders` warning, never present such a plan as covering the deadline, and say when stock runs out before a sent order arrives. Tool descriptions mention the arrival rule. Notebook summaries for `plan_orders` (quantity/needed, warnings) and `reorder_point`.
+
+### Design choices
+
+- Safety stock is held on every day from the arrival, not only at the deadline. An end-of-horizon check alone would count the March 12 order and need nothing. Requiring only that stock stay above zero before the receipt would need 60 reams, which $300 buys exactly from North at $5.00, so there would be no warning. The exercise requires one. Holding safety stock every day gives a need of 100.
+- The cover stays unclipped, as before: with nothing on order, days of lost sales before the arrival are still counted in the need, so results without sent orders are unchanged. Those days are reported as a warning instead, since no quantity ordered today can cover them.
+- The baseline in the exercise text (520 reams from West for $2,937) is from the course's reference data. This repository's fixtures give 160 reams for $896.00 before and after the change; the test pins that value.
+
+### Tests and verification
+
+- `tests/test_orders_count_on_arrival.py`: 13 offline tests (the three DONE WHEN checks, an order arriving after the deadline, a receipt inside the lead-time window, a gap before a receipt, cap-limited cover, skipped covered SKU, uncoverable days, unchanged baselines, prompt and summaries) and 4 PostgreSQL tests that run the service against the real RPCs (a real sent North order, its due date moved to March 12 or 16, the budget set to leave $300; the disruption baseline).
+- `.venv\Scripts\python.exe -m pytest -q`: 84 passed, 13 skipped offline. No earlier test changed.
+- Local PostgreSQL 16.2 in `C:\Users\Public\claude-pgtest` (C locale, Supabase roles): all 13 migrations applied, `tests/transactional_order_guards.sql` passed, and `pytest -q` with `TEST_DATABASE_URL` reported 97 passed. The folder was deleted afterwards.
+- Supabase: nothing to apply (no database change).

@@ -253,13 +253,76 @@ class InventoryService:
         return next((s for s in state["suppliers"] if s["supplier_code"] == code), None) or (_ for _ in ()).throw(ValueError("Unknown supplier"))
 
     def reorder_point(self, sku: str, supplier_code: str) -> dict[str, Any]:
+        """Is an order needed now? Sent orders count only from the day they arrive.
+
+        The reorder point covers the lead-time window: today .. today+lead-1, the days before an
+        order placed today could arrive. The inventory position is stock on hand plus sent orders
+        due inside that window; an order due later cannot help those days and is listed as
+        arriving after the window instead. If stock runs out inside the window even with the
+        receipts that do arrive in it, the product is reported below its reorder point too.
+        """
         st = self.state(); p = self._product(st, sku); d = Decimal(self.estimate_demand(sku)["average_daily_demand"])
         _, o = self._offer(st, supplier_code, sku); lead = int(o["lead_time_days"])
+        today = date.fromisoformat(st["simulated_date"]); window_end = today + timedelta(days=lead)
         point = d * lead + Decimal(int(p["safety_stock"]))
-        position = int(p["on_hand"]) + int(p["on_order"])
-        return {"sku": sku, "supplier_code": supplier_code, "lead_time_days": lead,
-                "reorder_point": str(point.quantize(Decimal("0.01"))), "inventory_position": position,
-                "reorder_needed": Decimal(position) <= point}
+        receipts = self._receipts(sku, today)
+        counted = sum(q for day, q in receipts.items() if day < window_end)
+        position = int(p["on_hand"]) + counted
+        stockout = self._first_gap(int(p["on_hand"]), receipts, d, today, window_end)
+        result = {"sku": sku, "supplier_code": supplier_code, "lead_time_days": lead,
+                  "reorder_point": str(point.quantize(Decimal("0.01"))), "inventory_position": position,
+                  "on_hand": int(p["on_hand"]), "on_order_in_window": counted,
+                  "on_order_after_window": [{"due_on": day.isoformat(), "quantity": q}
+                                            for day, q in sorted(receipts.items()) if day >= window_end],
+                  "window_end": (window_end - timedelta(days=1)).isoformat(),
+                  "stockout_in_window": stockout.isoformat() if stockout else None,
+                  "reorder_needed": Decimal(position) <= point or stockout is not None,
+                  "rule": "Inventory position = on hand + sent orders due before an order placed today would arrive."}
+        if stockout is not None:
+            result["note"] = (f"Stock runs out on {stockout.isoformat()}, before the sent orders that would cover it arrive; "
+                              f"an order placed today with this supplier arrives on {window_end.isoformat()}.")
+        return result
+
+    def _receipts(self, sku: str, today: date) -> dict[date, int]:
+        """Sent-order quantities of one SKU by arrival day. A past-due order arrives no earlier than today."""
+        receipts: dict[date, int] = {}
+        for o in self._open_orders():
+            due = max(date.fromisoformat(o["due_on"]), today)
+            for line in o["lines"]:
+                if line["sku"] == sku: receipts[due] = receipts.get(due, 0) + int(line["quantity"])
+        return receipts
+
+    @staticmethod
+    def _first_gap(on_hand: int, receipts: dict[date, int], demand: Decimal, start: date, end: date) -> date | None:
+        """First day in start .. end-1 whose demand the stock cannot fully meet (receipts arrive before sales)."""
+        if demand == ZERO: return None
+        stock = Decimal(on_hand); day = start
+        while day < end:
+            stock += Decimal(receipts.get(day, 0))
+            if stock < demand: return day
+            stock -= demand; day += timedelta(days=1)
+        return None
+
+    @staticmethod
+    def _deadline_need(on_hand: int, safety: int, receipts: dict[date, int], demand: Decimal,
+                       today: date, arrival: date, deadline: date) -> int:
+        """Units a new order arriving on `arrival` must bring to hold safety stock through the deadline.
+
+        For each day t from the arrival day to the day before the deadline, stock at the end of t must
+        stay at or above safety stock: on_hand + receipts due by t + q - demand * (days today..t) >= safety.
+        On the deadline itself, after that day's receipts, stock must still be at least safety stock.
+        A sent order counts only from the day it arrives, so an order due after the deadline does not
+        count at all. With nothing on order this equals the original cover formula,
+        demand * days to deadline + safety - on_hand.
+        """
+        def received_by(t: date) -> int: return sum(q for day, q in receipts.items() if day <= t)
+        needs = []
+        t = arrival
+        while t < deadline:
+            needs.append(Decimal(safety) + demand * ((t - today).days + 1) - on_hand - received_by(t))
+            t += timedelta(days=1)
+        needs.append(Decimal(safety) + demand * (deadline - today).days - on_hand - received_by(deadline))
+        return max(0, ceil_int(max(needs)))
 
     def _open_orders(self) -> list[dict[str, Any]]:
         try: return list(self._rpc("inventory_agent_get_open_orders") or [])
@@ -281,12 +344,8 @@ class InventoryService:
         demand = Decimal(self.estimate_demand(sku)["average_daily_demand"])
         if demand == ZERO: return {"sku": sku, "stockout_date": None, "days": None, "inevitable_gap": False, "note": "Zero demand."}
         current = date.fromisoformat(st["simulated_date"]); on_hand = int(p["on_hand"])
-        receipts: dict[date, int] = {}
-        for o in self._open_orders():
-            # A sent order already past due (not yet received) arrives no earlier than today.
-            due = max(date.fromisoformat(o["due_on"]), current)
-            for line in o["lines"]:
-                if line["sku"] == sku: receipts[due] = receipts.get(due, 0) + int(line["quantity"])
+        # A sent order already past due (not yet received) arrives no earlier than today.
+        receipts = self._receipts(sku, current)
         # Day convention: the simulated date is "today, not yet sold" (day 0). Each day,
         # deliveries due that day arrive first, then that day's average demand sells.
         # The stockout date is the first day whose demand cannot be fully met: stock
@@ -316,26 +375,38 @@ class InventoryService:
     def plan_orders(self) -> dict[str, Any]:
         st = self.state(); today = date.fromisoformat(st["simulated_date"]); deadline = date.fromisoformat(st["deadline"])
         cap_usage = self._order_usage()
-        remaining = money(st["budget"]) - money(st["budget_reserved"]); chosen=[]
+        remaining = money(st["budget"]) - money(st["budget_reserved"]); chosen=[]; warnings: list[str] = []
         for sku in st["active_skus"]:
             p = self._product(st, sku); forecast = self.predict_stockout(sku)
             if forecast["days"] is None or forecast["days"] > (deadline-today).days: continue
+            demand = Decimal(self.estimate_demand(sku)["average_daily_demand"])
+            # Sent orders count only from the day they arrive; one due after the deadline does not count.
+            receipts = self._receipts(sku, today)
             options = self.get_supplier_options(sku)
             viable=[]
             for o in options:
-                if today + timedelta(days=int(o["lead_time_days"])) > deadline: continue
+                arrival = today + timedelta(days=int(o["lead_time_days"]))
+                if arrival > deadline: continue
                 supplier=self._supplier(st,o["supplier_code"])
                 cap = int(st["trusted_cumulative_caps"].get(sku, 0))
                 remaining_cap = cap - cap_usage.get(sku, 0)
                 max_feasible = (remaining_cap // int(o["pack_size"])) * int(o["pack_size"])
                 if max_feasible < int(o["moq"]): continue
-                pos=int(p["on_hand"])+int(p["on_order"])
-                target=ceil_int(Decimal(self.estimate_demand(sku)["average_daily_demand"])*(deadline-today).days + Decimal(int(p["safety_stock"]))-Decimal(pos))
-                q=self._step_qty(o,min(max_feasible,max(int(o["moq"]),target)))
-                viable.append((int(o["lead_time_days"]), money(o["unit_price"]), supplier["supplier_code"], o, supplier, q))
+                need = self._deadline_need(int(p["on_hand"]), int(p["safety_stock"]), receipts, demand, today, arrival, deadline)
+                if need == 0 and receipts: continue  # Sent orders already cover every day this order could reach.
+                q=self._step_qty(o,min(max_feasible,max(int(o["moq"]),need)))
+                viable.append((int(o["lead_time_days"]), money(o["unit_price"]), supplier["supplier_code"], o, supplier, q, need, arrival))
+            # Days before the earliest possible arrival cannot be covered by any quantity: report them.
+            earliest = min([today + timedelta(days=int(o["lead_time_days"])) for o in options] + [deadline])
+            gap = self._first_gap(int(p["on_hand"]), receipts, demand, today, earliest)
+            if gap is not None:
+                warnings.append(f"{sku}: stock runs out on {gap.isoformat()} and no order placed today can arrive "
+                                f"before {earliest.isoformat()}; those days cannot be covered by any quantity.")
             if not viable: continue
-            viable.sort(key=lambda x:(x[0],x[1],x[2])); _,_,_,o,supplier,q=viable[0]
-            chosen.append({"sku":sku,"quantity":q,"offer":o,"supplier":supplier,"urgency_days":int(forecast["days"]),"reason":f"Projected stockout in {forecast['days']} days; selected {supplier['supplier_code']} with {o['lead_time_days']}-day lead."})
+            viable.sort(key=lambda x:(x[0],x[1],x[2])); _,_,_,o,supplier,q,need,arrival=viable[0]
+            chosen.append({"sku":sku,"quantity":q,"planned_before_budget":q,"offer":o,"supplier":supplier,"urgency_days":int(forecast["days"]),
+                           "needed_quantity":need,"arrives_on":arrival.isoformat(),
+                           "reason":f"Projected stockout in {forecast['days']} days; selected {supplier['supplier_code']} with {o['lead_time_days']}-day lead."})
         chosen.sort(key=lambda x:(x["urgency_days"],x["sku"]))
         groups: dict[str,list[dict[str,Any]]]={}
         for line in chosen: groups.setdefault(line["supplier"]["supplier_code"],[]).append(line)
@@ -357,9 +428,18 @@ class InventoryService:
         for code,ls in groups.items():
             try: quote=quotes[code]
             except (KeyError,ValueError): continue
-            orders.append({"supplier_code":code,"lines":[{"sku":l["sku"],"quantity":l["quantity"],"reason":l["reason"]} for l in ls],"quote":quote})
-        return {"orders":orders,"total":str(total),"budget_remaining":str(remaining),"fits_budget":total<=remaining,
-                "method":"Urgency-first heuristic: rank projected stockouts, choose deadline-feasible suppliers by lead then price, group supplier lines, then shrink least-urgent quantities by pack size. Not a global optimum."}
+            orders.append({"supplier_code":code,"lines":[{"sku":l["sku"],"quantity":l["quantity"],"needed_quantity":l["needed_quantity"],
+                                                          "arrives_on":l["arrives_on"],"reason":l["reason"]} for l in ls],"quote":quote})
+        for l in chosen:
+            if l["quantity"] < l["needed_quantity"]:
+                cause = "the budget" if l["quantity"] < l["planned_before_budget"] else "the trusted SKU cap"
+                warnings.append(f"{l['sku']}: planned {l['quantity']} covers less than the {l['needed_quantity']} needed "
+                                f"to hold safety stock through the deadline {deadline.isoformat()} (limited by {cause}).")
+        result = {"orders":orders,"total":str(total),"budget_remaining":str(remaining),"fits_budget":total<=remaining,
+                  "method":"Urgency-first heuristic: rank projected stockouts, choose deadline-feasible suppliers by lead then price, group supplier lines, then shrink least-urgent quantities by pack size. Not a global optimum.",
+                  "coverage_rule":"Sent orders count only from the day they arrive; orders due after the deadline do not count toward it."}
+        if warnings: result["warnings"] = warnings
+        return result
 
     def create_purchase_order(self, supplier_code: str, idempotency_key: str, lines: list[Any]) -> str:
         # StructuredTool validates nested CostLine values as Pydantic objects. Convert

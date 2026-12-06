@@ -1,0 +1,20 @@
+Implement Task 4 ("Orders count from the day they arrive") of Exercise 6 cleanly and completely:
+
+1. **Core Fix in `inventory_agent/inventory_tools.py`**:
+   - Inspect `reorder_point` and `plan_orders` (and compare against how `project_stockout` already credits incoming orders on their arrival/due date).
+   - Update both `reorder_point` and `plan_orders` so that an open/sent order counts toward available stock **only starting on the day it arrives** (`due_date` / arrival date), never before:
+     - In `reorder_point`: if stock on hand runs out before an incoming order arrives (within the lead-time / replenishment window), report the product as below its reorder point rather than counting late-arriving orders as already on the shelf.
+     - In `plan_orders`: compute the quantity needed to cover demand through the deadline (March 15) accounting for exact arrival dates of incoming orders (and ignoring orders arriving after March 15 for pre-deadline coverage), and emit a clear warning whenever the planned/affordable quantity covers less than what is needed before the deadline (including days before a late incoming order arrives or when budget limits the order).
+   - Preserve exact baseline behavior when nothing is on order: in the `disruption` scenario with North's reported delay, `plan_orders` must still propose 520 reams from West for $2,937.
+
+2. **Tests (`tests/test_orders_count_on_arrival.py`)**:
+   - Add dedicated unit and integration tests covering every DONE WHEN check from Task 4:
+     1) Paper with 80 reams on hand and a sent order of 200 reams arriving on March 12 (running out on March 5): `reorder_point` with a 3-day lead time reports paper below its reorder point.
+     2) Paper with 160 reams on hand, a sent order of 200 reams arriving on March 12, and $300 of budget left: `plan_orders` warns that its quantity covers less than the deadline needs (and verify the same warning appears when the order arrives after March 15).
+     3) Baseline check with nothing on order: in the `disruption` scenario with North's reported delay, `plan_orders` still proposes 520 reams from West for $2,937.
+     4) Confirm all existing tests continue to pass without regression.
+
+3. **Documentation, Prompts & Notebooks**:
+   - Save this prompt verbatim to `prompts/08-orders-count-on-arrival.txt`.
+   - Update `README.md` and `reports/ex6-run-log.md` to document the Task 4 changes and test results.
+   - Regenerate the notebooks (`node scripts/build_stage4_notebook.mjs`), run `.venv\Scripts\python.exe -m pytest -q` (and verify against a throwaway local Postgres in `C:\Users\Public\claude-pgtest` if any DB tests apply, deleting it afterwards), and commit & push cleanly to GitHub.
