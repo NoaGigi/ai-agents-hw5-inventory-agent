@@ -90,3 +90,23 @@ def test_scenario_report_lists_calls_metrics_and_decision_id():
 def test_summary_rows_are_one_compact_row_per_scenario():
     assert scenario_summary_rows({"anomaly": _anomaly_result()}) == [
         {"scenario": "anomaly", "checks_passed": "3/4", "tool_calls": 3, "orders": 0, "decision_ids": "17", "model_error": ""}]
+
+
+def test_notebook_tool_count_assertions_match_the_tool_list():
+    """Every tool-count assertion in the generated notebooks must equal the real number of model tools."""
+    import json as _json
+    import re
+    from pathlib import Path
+
+    from inventory_agent.tools import build_model_tools
+
+    from unittest.mock import MagicMock
+
+    expected = len(build_model_tools(MagicMock()))
+    root = Path(__file__).parents[1] / "notebooks"
+    for name in ("inventory-agent-stage3.ipynb", "inventory-agent-ex6.ipynb"):
+        cells = _json.loads((root / name).read_text(encoding="utf-8"))["cells"]
+        code = "\n".join("".join(c["source"]) for c in cells if c["cell_type"] == "code")
+        counts = re.findall(r'\["tool_count"\] == (\d+)|len\((?:names|tools)\) == (\d+)', code)
+        assert counts, name
+        assert {int(a or b) for a, b in counts} == {expected}, (name, counts)
