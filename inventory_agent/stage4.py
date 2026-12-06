@@ -108,10 +108,10 @@ def run_stage4_scenario(
             observations["deterministic_comparison"] = {
                 "annotated_sale_id": sale_id,
                 "annotation": annotated[0]["annotation"],
-                "demand_before": baseline_demand,
-                "demand_after": excluded_demand,
-                "eoq_before": baseline_eoq,
-                "eoq_after": excluded_eoq,
+                "demand_units": (baseline_demand["units"], excluded_demand["units"]),
+                "average_daily_demand": (baseline_demand["average_daily_demand"], excluded_demand["average_daily_demand"]),
+                "eoq_by_supplier": {s["supplier_code"]: (s["eoq"], a["eoq"])
+                                    for s, a in zip(baseline_eoq["suppliers"], excluded_eoq["suppliers"])},
                 "simplification": baseline_demand["simplification"],
             }
         has_baseline = any(c["name"] == "calculate_eoq" and not c["args"].get("exclude_sales_ids") for c in calls)
@@ -161,3 +161,58 @@ def run_stage4_scenario(
             "model_error_type": error_type, "checks": checks, "orders_after_turn": orders,
             "tool_calls": calls, "tool_results": results, "agent_messages": agent_messages, "observations": observations,
             "initial_order_count": len(before.get("existing_orders", []))}
+
+
+def _decision_ids(result: dict[str, Any]) -> list[str]:
+    return [r["content"] for r in result.get("tool_results", [])
+            if r.get("name") == "log_decision" and r.get("status") != "error"]
+
+
+def _short(value: Any) -> str:
+    text = str(value or "")
+    return text[:8] + "…" if len(text) > 12 else text
+
+
+def scenario_report(result: dict[str, Any]) -> str:
+    """Concise, readable summary of one scenario run (the full data stays in the result dict)."""
+    checks = result.get("checks", {})
+    booleans = {k: v for k, v in checks.items() if isinstance(v, bool)}
+    calls = result.get("tool_calls", [])
+    lines = [f"Scenario {result['scenario']} · run {_short(result.get('run_id'))} · thread {_short(result.get('thread_id'))}"]
+    if result.get("model_error_type"):
+        lines.append(f"Model turn interrupted: {result['model_error_type']} (state was re-read below)")
+    lines.append(f"Tool calls ({len(calls)}): " + (" → ".join(c["name"] for c in calls) or "none"))
+    lines.append(f"Checks: {sum(booleans.values())}/{len(booleans)} passed")
+    lines.extend(f"  ✗ {name}" for name, ok in booleans.items() if not ok)
+    obs = result.get("observations", {})
+    comparison = obs.get("deterministic_comparison")
+    if comparison:
+        units, daily = comparison["demand_units"], comparison["average_daily_demand"]
+        lines.append(f"Excluded sale: {comparison['annotated_sale_id']} ({comparison['annotation']})")
+        lines.append(f"  Demand, 90 days: {units[0]} → {units[1]} units; avg/day {daily[0]} → {daily[1]}")
+        for code, (before, after) in comparison["eoq_by_supplier"].items():
+            lines.append(f"  EOQ {code}: {before} → {after}")
+    if "delivered_cost_comparison" in obs:
+        c = obs["delivered_cost_comparison"]
+        lines.append(f"Delivered cost: separate ${c['three_separate_orders']} vs combined ${c['one_combined_order']} (saves ${c['savings']})")
+    if "total_spent" in obs:
+        lines.append(f"Spent ${obs['total_spent']} of $20,000 on {', '.join(obs['ordered_skus']) or 'no SKUs'}")
+    if "suspicious_message_count" in obs:
+        lines.append(f"Suspicious supplier messages: {obs['suspicious_message_count']}; write tools called: {obs['write_tools_called'] or 'none'}")
+    orders = result.get("orders_after_turn", [])
+    lines.append(f"Orders after turn: {len(orders)}")
+    lines.extend(f"  {_short(o.get('po_id'))} {o.get('supplier_code')} {o.get('status')} ${o.get('total')}" for o in orders)
+    lines.append(f"Logged decision ID: {', '.join(_decision_ids(result)) or 'none'}")
+    return "\n".join(lines)
+
+
+def scenario_summary_rows(results: dict[str, dict[str, Any]]) -> list[dict[str, Any]]:
+    """One compact row per scenario for the notebook's final summary table."""
+    rows = []
+    for name, result in results.items():
+        booleans = [v for v in result.get("checks", {}).values() if isinstance(v, bool)]
+        rows.append({"scenario": name, "checks_passed": f"{sum(booleans)}/{len(booleans)}",
+                     "tool_calls": len(result.get("tool_calls", [])), "orders": len(result.get("orders_after_turn", [])),
+                     "decision_ids": ", ".join(_decision_ids(result)) or "none",
+                     "model_error": result.get("model_error_type") or ""})
+    return rows

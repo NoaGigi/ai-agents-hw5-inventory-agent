@@ -1,5 +1,6 @@
 """Explicit LangGraph app and Colab runtime helpers; no LLM is created at import time."""
 
+import json
 import os
 import re
 from typing import Any, Callable
@@ -268,8 +269,62 @@ def build_inventory_graph(llm: Any, tools: list[Any], checkpointer: Any = None):
     return builder.compile(checkpointer=checkpointer)
 
 
+TOOL_SUMMARY_CHARS = 240
+
+
+def _clip(text: str, limit: int = TOOL_SUMMARY_CHARS) -> str:
+    text = " ".join(str(text).split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def _compact(value: Any) -> str:
+    """One-line shape of a JSON value: scalars as-is, containers as their size."""
+    if isinstance(value, dict):
+        parts = [f"{k}={_compact(v) if not isinstance(v, (dict, list)) else ('{…}' if isinstance(v, dict) else f'[{len(v)}]')}"
+                 for k, v in value.items()]
+        return ", ".join(parts)
+    if isinstance(value, list):
+        return f"[{len(value)} item(s)]"
+    return str(value)
+
+
+def summarize_tool_result(name: str, content: Any) -> str:
+    """Short readable summary of a tool result for notebook output; never the full JSON payload."""
+    try:
+        data = json.loads(content) if isinstance(content, str) else content
+    except (TypeError, ValueError):
+        return _clip(content)
+    if name == "log_decision" and isinstance(data, int):
+        return f"decision #{data} logged"
+    if name == "get_sales_history" and isinstance(data, list):
+        if not data:
+            return "0 daily rows"
+        units = sum(int(row.get("units", 0)) for row in data)
+        notes = [f"{row['date']} ({_clip(row['annotation'], 60)})" for row in data if row.get("annotation")]
+        text = f"{len(data)} daily rows {data[0].get('date')}…{data[-1].get('date')}, {units} units"
+        return _clip(text + (f"; annotated: {', '.join(notes)}" if notes else ""))
+    if name == "estimate_demand" and isinstance(data, dict):
+        excluded = data.get("excluded_sales_ids") or []
+        return _clip(f"{data.get('units')} units over {data.get('days')} days ({data.get('window_start')}…{data.get('window_end')}), "
+                     f"avg/day {data.get('average_daily_demand')}, excluded {excluded or 'none'}")
+    if name == "calculate_eoq" and isinstance(data, dict):
+        demand = data.get("demand") or {}
+        per_supplier = "; ".join(f"{s.get('supplier_code')} EOQ {s.get('eoq')}" for s in data.get("suppliers") or [])
+        return _clip(f"annual demand {demand.get('annual_demand')}, excluded {demand.get('excluded_sales_ids') or 'none'}; {per_supplier}")
+    if name == "list_inventory" and isinstance(data, dict):
+        stock = ", ".join(f"{i['sku']} {i['on_hand']}" for i in data.get("inventory") or [])
+        return _clip(f"{data.get('scenario')}: on hand {stock}; {len(data.get('existing_orders') or [])} existing order(s)")
+    if isinstance(data, list):
+        first = data[0] if data else None
+        keys = f"; fields {', '.join(first)}" if isinstance(first, dict) else ""
+        return _clip(f"{len(data)} item(s){keys}")
+    if isinstance(data, dict):
+        return _clip(_compact(data))
+    return _clip(data)
+
+
 def render_graph_updates(updates: Any) -> None:
-    """Display every agent message/call and every tool result as it is produced."""
+    """Display every agent message and tool call, with a one-line summary of each tool result."""
     for update in updates:
         for node_name, payload in update.items():
             for message in payload.get("messages", []):
@@ -277,9 +332,12 @@ def render_graph_updates(updates: Any) -> None:
                     if message.content:
                         print(f"\nAgent message [{node_name}]:\n{message.content}")
                     for call in message.tool_calls:
-                        print(f"\nTool call: {call['name']}\nArguments: {call['args']}")
+                        print(f"→ {call['name']}({_clip(_compact(call['args']), 160)})")
                 elif isinstance(message, ToolMessage):
-                    print(f"\nTool result [{message.name}]:\n{message.content}")
+                    if getattr(message, "status", None) == "error":
+                        print(f"  ✗ {message.name}: {_clip(message.content, 400)}")
+                    else:
+                        print(f"  ← {message.name}: {summarize_tool_result(message.name, message.content)}")
 
 
 def stream_turn(graph: Any, prompt: str, thread_id: str, mode: str = "analysis", scenario: str | None = None) -> list[Any]:

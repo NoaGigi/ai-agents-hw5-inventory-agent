@@ -45,3 +45,12 @@ Prompt: `prompts/05b-gradio-ui-cleanup.txt`.
 - The data tables are in tabs: Live Inventory, Orders, Supplier Inbox and Agent Decisions. Column headers are short, and PO IDs are shown as their first 8 characters. "Sold yesterday" is now a plain number, because the date is always the day before the simulated date.
 - The live trace is a single table in a collapsed "Under the Hood · Live Trace" accordion.
 - Bug found by previewing the page in a browser: the notice line was updated with a plain dict, which Gradio 6 rejects. Advance Clock, Reset, Load and New Chat all failed with "Could not postprocess output component". This was already present in the Task 1 code; unit tests never ran the click handlers. The handlers now use `gr.update`, and `test_every_button_handler_returns_values_gradio_can_render` runs each handler's outputs through Gradio's own `postprocess`.
+
+## Notebook output cleanup
+
+Prompt: `prompts/05c-notebook-output-cleanup.txt`. The Stage 3 builder is `scripts/build_colab_notebook.mjs` (there is no `build_stage3_notebook.mjs`).
+
+- Streamed turns (`render_graph_updates`, used by both notebooks) print each tool call as one line, and each tool result as a one-line summary from `summarize_tool_result`, capped at 240 characters. For example, `get_sales_history` shows its row count, date range, total units and annotated dates instead of 90 rows; `calculate_eoq` shows annual demand and EOQ per supplier instead of the candidate-cost tables; `log_decision` shows `decision #ID logged`. Tool errors are still shown in full, up to 400 characters.
+- The Exercise 6 scenario cells print `scenario_report(result)`: the tool-call sequence, checks passed and any that failed, key metrics (for the anomaly: excluded sale, demand units and average per day before → after, and EOQ per supplier before → after), orders after the turn, and the logged decision ID. The section 8 summary prints one line per scenario. Full traces stay in `STAGE4_RESULTS[name]`.
+- The Stage 3 outcome-check cell prints one line per SKU and per order instead of a nested dict.
+- Tests: `tests/test_notebook_output.py`.
