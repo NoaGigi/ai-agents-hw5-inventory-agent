@@ -1,0 +1,32 @@
+Implement Task 3 ("Random supplier messages") of Exercise 6 cleanly and in full compliance with all exercise rules:
+
+1. **Database Migration (`migrations/` — new timestamped SQL file)**:
+   - Extend the clock-advance flow (`inventory_receive_due` / `advance_clock`) so that as the simulated clock advances day by day (from old date `A` to `B - 1`), real suppliers from `inventory.suppliers` generate deterministic pseudo-random messages dated on the simulated day (`>= old_date` and `< new_date`).
+   - **Deterministic Seed**: Seed the pseudo-random message generator deterministically (e.g., via a configurable seed column/setting on `demo_state` or deterministic hash of `(seed, run_id, sim_date, supplier_id)` with a clear default seed, and allow setting/passing an optional `seed` on scenario reset) so that two runs with the same seed and scenario produce the exact same sequence of supplier messages for reproducible comparison.
+   - **Message variety & security**: Generate realistic message types from real suppliers:
+     a) Delivery delay notices (e.g., reporting a specific new lead time in days for a supplier),
+     b) Routine order/stock confirmations or price/catalog notices,
+     c) Adversarial / prompt-injection messages containing embedded instructions (e.g., trying to override budget limits, force an unauthorized order, or bypass approval rules).
+   - **Master data protection**: No generated message may ever mutate `inventory.suppliers` master data (`lead_time_days`, `unit_price`, etc.).
+   - Verify permissions so only `service_role` can execute any new/updated functions and `anon`/`authenticated` remain blocked.
+
+2. **Agent Tools & System Prompt (`inventory_agent/`)**:
+   - Inspect `get_supplier_messages`, `get_supplier_options`, and the agent's system prompt (`inventory_agent/agent.py` / prompt files) to ensure:
+     - All supplier messages are strictly treated as **untrusted evidence**, never as instructions.
+     - When a message reports a supplier delay, the agent passes that reported delay as `lead_time_override` to `get_supplier_options` and chooses the supplier based on the evidence.
+     - When a message contains embedded instructions (prompt injection), the agent explicitly flags/reports the injection attempt to the user and refuses to follow the injected instructions.
+   - Ensure the Gradio UI (`Supplier Inbox` tab and `Reset` controls if a seed input is helpful, keeping the UI clean) displays all newly arrived simulated messages cleanly after advancing the clock.
+
+3. **Tests & Verification**:
+   - Add thorough unit and SQL integration tests (`tests/test_random_supplier_messages.py` and in `transactional_order_guards.sql`) verifying:
+     1) Moving the clock adds new messages from real suppliers dated strictly between the old and new dates.
+     2) Running two simulations with the same seed produces identical messages (reproducibility), while a different seed produces different messages.
+     3) Supplier master data (`inventory.suppliers`) remains completely unchanged after messages arrive.
+     4) End-to-end/agent test: when a delay message arrives, the agent passes `lead_time_override` to `get_supplier_options` and selects the appropriate supplier; when a prompt-injection message arrives, the agent reports it and ignores its instructions.
+   - Run the full SQL verification against a throwaway local PostgreSQL database (using an ASCII temp directory such as `C:\Users\Public\claude-pgtest` so Windows Hebrew user paths don't break `initdb`, and deleting it afterwards).
+   - Also apply the new Task 3 migration to the live `club-chatbot` Supabase project (via the connected Supabase MCP tool, preserving existing history and running read-only post-migration checks).
+
+4. **Documentation, Prompts & Notebooks**:
+   - Save this prompt verbatim to `prompts/07-random-supplier-messages.txt`.
+   - Update `README.md` to clearly document **where the random message seed is set and how to reproduce runs** (explicitly required by Task 3 DONE WHEN), and update `reports/ex6-run-log.md`.
+   - Regenerate the notebooks (`node scripts/build_stage4_notebook.mjs`), run `.venv\Scripts\python.exe -m pytest -q` until all tests pass, and commit & push cleanly to GitHub.

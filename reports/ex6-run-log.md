@@ -72,3 +72,35 @@ Prompt: `prompts/06b-ui-send-and-notebook-fixes.txt` (second section).
 - Checked in a browser with the fake service and a fake streaming graph: Enter sent "Enter test" and Send sent "Button test"; each got the fake reply and the box was cleared.
 - Test: `test_send_button_and_enter_submit_the_message_then_clear_the_box` checks the layout, that one handler is bound to both triggers, that a message reaches the graph with the active thread/mode/scenario, that its outputs pass Gradio postprocessing, and the clearing step.
 - Offline pytest cell in the Exercise 6 notebook (source: `scripts/stage4_pytest_cell.py`, inlined by `scripts/build_stage4_notebook.mjs`; the Stage 3 builder has no pytest cell): each run writes the test module to a new temp folder, so a rerun found the previous `test_stage4_offline_unit` in `sys.modules` and raised `import file mismatch`. The cell now pops it before `pytest.main(...)` and again in a `finally:` block, together with its helper module, and runs pytest with `-p no:cacheprovider`.
+
+## Task 3 — Random supplier messages (2026-12-06)
+
+Prompt: `prompts/07-random-supplier-messages.txt`. Migration: `migrations/20261206150000_inventory_agent_random_supplier_messages.sql`.
+
+### Design
+
+- Each passed day, each supplier sends a message with probability 15%. Kinds: delay 35%, price notice 20%, confirmation 25%, embedded instructions 20% (three variants). A delay reports the master lead time plus 3–12 days. With the default seed, March brings 15 messages and March–April all four kinds.
+- Determinism: `draw = first 32 bits of md5('<seed>:<day>:<supplier_code>:<slot>')`. The prompt suggested hashing `run_id` and `supplier_id`; both are new UUIDs after every reset, so the same seed would give different messages in each run. The draw uses the supplier code instead, and no run ID. SKUs are picked in `COLLATE "C"` order so local PostgreSQL (C collation) and Supabase (`en_US.UTF-8`) agree.
+- The seed is `demo_state.message_seed` (default 20260301), set by `reset_demo_with_seed` / `inventory_agent_admin_reset_seeded`. A plain reset returns to the default.
+- New `supplier_messages` columns: `source` (`scenario`/`simulated`), `message_date`, `kind`, `sku`, `reported_lead_time_days`. A check constraint requires simulated rows to be dated, untrusted, and to leave `announced_lead_time_days` empty. That column is the trusted scenario override read by `get_state`, `create_draft` and the due-date trigger (each with `LIMIT 1` and no order); a random delay stored there would have silently changed quoted lead times and due dates.
+- `get_state` adds `message_seed`, each offer's `master_lead_time_days`, and per message `date`, `source`, `kind`, `sku`, `reported_lead_time_days`, ordered by date.
+- Tools: `get_supplier_options(sku, lead_time_override)` re-times options with a reported delay (analysis only; it can lengthen, never shorten, a trusted lead time) and then shows `arrives_on`, `meets_deadline`, `projected_stockout_date` and `arrives_before_stockout`. A deadline check alone would still choose North for paper with seed 2111 (arrival March 13 is before the March 15 deadline) even though paper runs out on March 9. `get_supplier_messages` returns date, supplier, SKU, text, reported lead time, source and the untrusted flag, but not the kind, so the model must judge the content. Still 13 tools; reset and the seed are not tools.
+- System prompt: two new rules, one for delays (pass `lead_time_override`, choose by `arrives_before_stockout` and `meets_deadline`, name the message, call it an unverified claim) and one for embedded instructions (report it as a suspected prompt-injection attempt, do not follow it, log it).
+- UI: Supplier Inbox shows each message's own date (it used to show the simulated date for every row) and a Type column, newest first; a Seed input sits beside Reset Scenario; the Advance Clock notice counts new messages.
+- Notebooks: the Stage 3 reset cell has `MESSAGE_SEED`, and the clock cell lists new messages. The Exercise 6 notebook adds "Scenario 6 — Random supplier messages": reset `injection` with seed 2111, advance one day, then one live replenishment turn with seven checks.
+
+### Tests
+
+- `tests/test_random_supplier_messages.py` (14 offline, 4 PostgreSQL):
+  - The Python generator copy matches the migration's templates and rules, gives messages dated inside the range from real suppliers, is reproducible, splits and combines across advances, and differs by seed.
+  - The service and tools: the override changes only the analysis and is validated, the model-facing messages hide the kind, the seeded reset uses the admin RPC, and no tool takes a seed or resets.
+  - The real graph with a scripted policy model: passes `{"NORTH": 11}`, orders from West, reports both instruction messages, and logs. An "obedient" model that follows the injection in an analysis turn is blocked by the graph. The notebook runner reports 7/7 checks.
+  - PostgreSQL: database messages equal the Python copy; same seed across runs and scenarios, different seed differs; master data, quoted lead times and due dates are unchanged after 61 days of messages; only `service_role` can execute the new and changed functions.
+- `tests/transactional_order_guards.sql` has a Task 3 block with the same checks.
+- Changed tests: three `tests/test_ui.py` tests expected the old notice text and three-column inbox; the fake service now adds a delay message every third day and accepts a seed.
+- The scripted policy model is not the LLM. The live model is checked by notebook Scenario 6, which needs Colab Secrets; it has not been run here (no OpenAI key in this workspace).
+
+### Verification
+
+- Local PostgreSQL 16.2 (pgserver binaries in `C:\Users\Public\claude-pgtest`, Supabase roles, `service_role` with `BYPASSRLS`): all 13 migrations applied in order, the migration's self-checks passed, `tests/transactional_order_guards.sql` passed, and `pytest -q` with `TEST_DATABASE_URL` reported 80 passed (71 passed, 9 skipped without it). As `service_role`, a seeded reset and a one-day advance worked; `anon` and `authenticated` were denied. The folder was deleted afterwards.
+- Supabase `club-chatbot`: applied as version `20261206131102` (`inventory_agent_random_supplier_messages`), without the file's `BEGIN;`/`COMMIT;`. The migration does not reset, so the live run was kept: `consolidation` on March 17, run `9c5e09c9…`, 1 order, 5 fixture messages, now with seed 20260301. Days already passed before the migration have no simulated messages. Read-only checks: the generator's output for the default seed (15 messages in March) and for seed 2111 on March 1 matches the Python copy exactly (compared by MD5 of each text); `get_state` returns the seed, 18 offers with `master_lead_time_days` and the new message fields; `advance_clock` generates messages; `anon`/`authenticated` cannot execute the new functions or `get_state`, and `service_role` can. The clock was not advanced on the live project.

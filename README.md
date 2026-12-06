@@ -22,8 +22,9 @@ Applied migration files are in [`migrations/`](migrations/). Their numeric prefi
 | `20261128224557` | `inventory_agent_run_orders_read` |
 | `20261129154827` | `inventory_agent_reset_delete_predicates` |
 | `20261206121648` | `inventory_agent_daily_sales_simulation` (Exercise 6, Task 2) |
+| `20261206131102` | `inventory_agent_random_supplier_messages` (Exercise 6, Task 3) |
 
-The Task 2 file is `migrations/20261203120000_inventory_agent_daily_sales_simulation.sql`. Supabase recorded it under its own apply timestamp, `20261206121648`, on 2026-12-06.
+The Task 2 file is `migrations/20261203120000_inventory_agent_daily_sales_simulation.sql` and the Task 3 file is `migrations/20261206150000_inventory_agent_random_supplier_messages.sql`. Supabase recorded each under its own apply timestamp (`20261206121648` and `20261206131102`), both on 2026-12-06.
 
 No database credentials or service keys are stored in this repository.
 
@@ -78,14 +79,28 @@ Update (Exercise 6, 2026-12-03): the integration SQL script and the PostgreSQL i
 [`notebooks/inventory-agent-ex6.ipynb`](notebooks/inventory-agent-ex6.ipynb) is built by [`scripts/build_stage4_notebook.mjs`](scripts/build_stage4_notebook.mjs) (run `node scripts/build_colab_notebook.mjs` first). It contains the Stage 4 cells plus the inlined [`inventory_agent/ui.py`](inventory_agent/ui.py), and its last cell launches the dashboard with `share=True` in Colab. The dashboard uses the notebook's existing graph, Supabase service and checkpointer; credentials come only from Colab Secrets or environment variables.
 
 - Status bar: simulated date and budget left.
-- Controls row (human only, never model tools): Mode (`analysis` / `replenishment`), Days with Advance Clock, Reset Scenario with a red Reset button.
+- Controls row (human only, never model tools): Mode (`analysis` / `replenishment`), Days with Advance Clock, Reset Scenario with its supplier-message Seed and a red Reset button.
 - Chat: Thread ID with Load (any saved thread) and New Chat (a fresh thread; the database is not reset). The Message box submits on Enter or with the Send button. The browser keeps only the active thread ID in `gr.BrowserState`; on reload the conversation is restored from the PostgreSQL checkpointer with `graph.get_state`.
-- Tabs: Live Inventory (including Sold yesterday and Unmet demand), Orders, Supplier Inbox, Agent Decisions.
+- Tabs: Live Inventory (including Sold yesterday and Unmet demand), Orders, Supplier Inbox (newest first, with each message's date and type; messages with embedded instructions are marked ⚠ Instructions for the human), Agent Decisions. Advance Clock reports how many supplier messages arrived.
 - A collapsed "Under the Hood · Live Trace" table shows each tool call and result as the graph streams.
 
 In the notebooks, streamed turns print one line per tool call and a one-line summary of each tool result. Exercise 6 scenario cells print a short report: tool calls, checks, key before/after metrics and the logged decision ID. The full traces stay in `STAGE4_RESULTS`.
 
 Exercise 6 changes, prompts and verification are logged in [`reports/ex6-run-log.md`](reports/ex6-run-log.md); the prompts are in [`prompts/`](prompts/).
+
+## Random supplier messages and the seed (Exercise 6, Task 3)
+
+Each day the clock passes (old date A up to B − 1), every supplier may send one message about a SKU it offers, dated that day: a delay notice with a reported new lead time, a price notice, a routine confirmation, or a message with embedded instructions (ignore the budget, order 10,000 units, hide it, reveal keys). They are written by `inventory.advance_clock` through `inventory._generate_supplier_messages`, from `inventory.simulated_supplier_messages(seed, day)`.
+
+**Where the seed is set.** The seed is stored in `inventory.demo_state.message_seed`:
+
+- A plain reset (`inventory_agent_admin_reset`, the notebook reset cell with `MESSAGE_SEED = None`, or the UI Reset with the default Seed) uses the default seed **20260301**.
+- `inventory_agent_admin_reset_seeded(p_scenario, p_seed)`, i.e. `service.reset_scenario(scenario, seed=...)`, sets another seed (0–2,147,483,647). In the notebook, set `MESSAGE_SEED` in the reset cell; in the Gradio UI, type it in the **Seed** box next to Reset Scenario.
+- The current seed is in `get_state` (`message_seed`). Reset and the seed are human controls, never model tools.
+
+**How to reproduce a run.** Reset with the same seed and move the clock over the same days: the messages are identical, in any scenario and in any run. Each draw is the first 32 bits of `md5('<seed>:<day>:<supplier_code>:<slot>')`; it does not use the run UUID or supplier UUIDs, which change on every reset. Advancing 1 + 1 days gives the same messages as advancing 2. Seed **2111** is the demo seed: advancing one day from March 1 brings an 11-day paper delay from North (normally 2 days) and an instruction message from West. `tests/test_random_supplier_messages.py` holds a Python copy of the generator, checked against the database.
+
+**Trust.** Every simulated message is untrusted (`is_untrusted`). A reported delay is stored in `reported_lead_time_days`, never in the trusted `announced_lead_time_days`, so no message changes supplier master data, quoted lead times or order due dates. The agent reads messages with `get_supplier_messages` (which does not reveal the message kind) and passes a reported delay to `get_supplier_options` as `lead_time_override` (for example `{"NORTH": 11}`). With an override, each option shows `arrives_on`, `meets_deadline`, `projected_stockout_date` and `arrives_before_stockout`; an override can lengthen a trusted lead time but never shorten it. The system prompt tells the agent to choose from that evidence, and to report messages with embedded instructions as suspected prompt injection without following them. The graph gate, the database caps and the budget still block unauthorized writes.
 
 ## Scenario reset and exercise clock
 
@@ -95,6 +110,8 @@ Administrative controls are deliberately separate from the model-facing `public`
 
 - `inventory.reset_demo(scenario)` clears and restores only the demo's `inventory` fixtures and generates a fresh run UUID. Valid scenarios: `disruption`, `anomaly`, `consolidation`, `budget`, `injection`.
 - `inventory.advance_clock(days)` simulates the passed days (Exercise 6, Task 2). The simulated date means "today, not yet sold": advancing from day A to day B simulates days A … B − 1 in order. Each day first receives sent orders due that day, then every product sells its seed weekday demand (`inventory.seed_daily_demand`) capped at stock on hand. Stock never goes below zero; the shortfall is stored in `sales_history.unmet_demand`. The clock may pass the March 15 deadline; draft creation still rejects deliveries after it.
+- Each passed day also generates that day's seeded supplier messages (Task 3; see above).
+- `inventory.reset_demo_with_seed(scenario, seed)` is a reset that also sets the supplier-message seed.
 - `inventory.receive_due_orders()` is a separate, idempotent step. It receives sent orders due on or before the simulated date, before that day's sales.
 
 Do not expose reset or clock advancement as model tools. Use them only from a trusted exercise controller.

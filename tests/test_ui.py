@@ -58,6 +58,7 @@ class FakeService:
         ]
         self.current["products"][0].update({"name": "Blue Pen", "on_hand": 5, "safety_stock": 2})
         self.reset_calls = []
+        self.seed_calls = []
         self.advance_calls = []
         self.receive_calls = 0
         self.orders = [{
@@ -72,9 +73,11 @@ class FakeService:
     def _run_orders(self):
         return self.orders
 
-    def reset_scenario(self, scenario):
+    def reset_scenario(self, scenario, seed=None):
         self.reset_calls.append(scenario)
-        self.current = dict(self.current, scenario=scenario, run_id=f"run-{len(self.reset_calls)}")
+        self.seed_calls.append(seed)
+        self.current = dict(self.current, scenario=scenario, run_id=f"run-{len(self.reset_calls)}",
+                            message_seed=20260301 if seed is None else seed)
 
     def _receive_by(self, day):
         received = 0
@@ -99,6 +102,13 @@ class FakeService:
                 product["daily_sales"].append(
                     {"date": day.isoformat(), "units": sold, "unmet_demand": 2 - sold}
                 )
+            # Stand-in for the database's seeded messages: one delay notice every third day.
+            if day.day % 3 == 0:
+                self.current["supplier_messages"].append({
+                    "supplier": "NORTH", "date": day.isoformat(), "kind": "delay", "source": "simulated",
+                    "sku": "PEN-BLU", "reported_lead_time_days": 9,
+                    "message": f"Delay notice from North Paper dated {day.isoformat()}.",
+                })
             day += timedelta(days=1)
         self.current["simulated_date"] = day.isoformat()
         return day.isoformat()
@@ -170,7 +180,7 @@ def test_reset_handler_uses_human_service_and_returns_fresh_thread_and_panels():
     assert "Thread" not in status and thread_id not in status and "Mode" not in status
     assert orders[0][0] == "po-1"
     assert inventory[0][0] == "PEN-BLU"
-    assert messages[0][1:] == ["WEST", "Delivery remains available."]
+    assert messages[0] == ["scenario", "WEST", "Scenario", "Delivery remains available."]
     assert decisions == []
 
 
@@ -183,7 +193,7 @@ def test_advance_clock_handler_advances_then_receives_and_refreshes_panels():
     # March 1-2 sell 2 + 2 of the 5 pens; the order due March 3 arrives via receive_due.
     assert notice == (
         "Advanced from 2026-03-01 to 2026-03-03: sold 4 unit(s), "
-        "0 unit(s) of demand unmet, received 1 order(s)."
+        "0 unit(s) of demand unmet, received 1 order(s), 0 new supplier message(s)."
     )
     assert "2026-03-03" in panels[0]
     inventory_row = panels[2][0]
@@ -201,14 +211,17 @@ def test_advance_clock_handler_reports_unmet_demand_and_receipts_inside_the_rang
     # Mar 1-2 sell 4 (1 left); Mar 3 receives 10 before selling; Mar 3-6 sell 8 (3 left).
     assert notice == (
         "Advanced from 2026-03-01 to 2026-03-07: sold 12 unit(s), "
-        "0 unit(s) of demand unmet, received 1 order(s)."
+        "0 unit(s) of demand unmet, received 1 order(s), 2 new supplier message(s)."
     )
     notice, panels = handle_advance_clock(runtime, 3, "saved-thread")
     # Mar 7 sells 2 (1 left), Mar 8 sells 1 with 1 unmet, Mar 9 sells 0 with 2 unmet.
     assert notice == (
         "Advanced from 2026-03-07 to 2026-03-10: sold 3 unit(s), "
-        "3 unit(s) of demand unmet, received 0 order(s)."
+        "3 unit(s) of demand unmet, received 0 order(s), 1 new supplier message(s)."
     )
+    # Newest message first, with its own date and a human-readable type.
+    assert panels[3][0] == ["2026-03-09", "NORTH", "Delay", "Delay notice from North Paper dated 2026-03-09."]
+    assert [row[0] for row in panels[3]] == ["2026-03-09", "2026-03-06", "2026-03-03", "scenario"]
     inventory_row = panels[2][0]
     assert inventory_row[2] == 0
     assert inventory_row[7] == 3
@@ -383,3 +396,27 @@ def test_send_button_and_enter_submit_the_message_then_clear_the_box(monkeypatch
     # The chained step after the turn clears the Message box.
     clear_fn = next(fn for fn in app.fns.values() if fn.outputs == [prompt] and not fn.inputs)
     assert clear_fn.fn() == ""
+
+
+def test_reset_passes_an_optional_seed_and_validates_it():
+    service = FakeService()
+    runtime = _runtime(service)
+    handle_reset(runtime, "injection")
+    handle_reset(runtime, "injection", "analysis", 2111)
+    handle_reset(runtime, "injection", "analysis", 2111.0)  # gr.Number may deliver a float
+    assert service.seed_calls == [None, 2111, 2111]
+    assert runtime["state"]["message_seed"] == 2111
+    with pytest.raises(ValueError, match="whole number"):
+        handle_reset(runtime, "injection", "analysis", 1.5)
+
+
+def test_reset_control_row_has_a_seed_input(monkeypatch):
+    monkeypatch.setattr("gradio.utils.safe_get_lock", asyncio.Lock)
+    monkeypatch.setattr("gradio.utils.safe_get_stop_event", asyncio.Event)
+    monkeypatch.setattr("gradio.queueing.safe_get_lock", asyncio.Lock)
+    gradio_ui = __import__("gradio")
+    app = build_gradio_app(_runtime())
+    seed = next(b for b in app.blocks.values() if isinstance(b, gradio_ui.Number) and b.label == "Seed")
+    assert seed.value == 20260301 and seed.precision == 0
+    reset_fn = next(fn for fn in app.fns.values() if getattr(fn.fn, "__name__", "") == "on_reset")
+    assert seed in reset_fn.inputs

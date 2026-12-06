@@ -91,19 +91,67 @@ class InventoryService:
     def get_sales_history(self, sku: str) -> list[dict[str, Any]]:
         return list(self._product(self.state(), sku)["daily_sales"] or [])
 
-    def get_supplier_options(self, sku: str) -> list[dict[str, Any]]:
+    def get_supplier_options(self, sku: str, lead_time_override: dict[str, int] | None = None) -> list[dict[str, Any]]:
+        """Supplier offers for a SKU, optionally re-timed with lead times reported in supplier messages.
+
+        lead_time_override maps supplier_code -> reported lead time in days. It only changes this
+        analysis: never supplier master data, quoted prices or the due date the database sets on an
+        order. An override can lengthen a lead time but never shorten it below the trusted one, so a
+        false "faster delivery" claim cannot make a supplier look better.
+        """
+        overrides = dict(lead_time_override or {})
         st = self.state()
+        offered = {s["supplier_code"] for s in st["suppliers"] for o in s["offers"] or [] if o["sku"] == sku}
+        if not offered:
+            raise ValueError(f"No supplier offers {sku}")
+        for code, days in overrides.items():
+            if code not in offered:
+                raise ValueError(f"lead_time_override names {code}, which does not offer {sku}")
+            if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= 365:
+                raise ValueError("lead_time_override values must be whole days from 1 to 365")
+        today = date.fromisoformat(st["simulated_date"])
+        deadline = date.fromisoformat(st["deadline"])
+        stockout = self.predict_stockout(sku).get("stockout_date") if overrides else None
         options = []
         for s in st["suppliers"]:
             for o in s["offers"] or []:
-                if o["sku"] == sku:
-                    options.append({"supplier_code": s["supplier_code"], "supplier_name": s["name"],
-                                    "ordering_fee": s["ordering_fee"], "shipping_fee": s["shipping_fee"],
-                                    "free_shipping_threshold": s["free_shipping_threshold"], **o})
+                if o["sku"] != sku:
+                    continue
+                code = s["supplier_code"]
+                trusted = int(o["lead_time_days"])
+                master = int(o.get("master_lead_time_days", trusted))
+                lead, source = trusted, ("scenario" if trusted != master else "master")
+                option = {"supplier_code": code, "supplier_name": s["name"],
+                          "ordering_fee": s["ordering_fee"], "shipping_fee": s["shipping_fee"],
+                          "free_shipping_threshold": s["free_shipping_threshold"], **o,
+                          "master_lead_time_days": master}
+                if code in overrides:
+                    reported = int(overrides[code])
+                    option["reported_lead_time_days"] = reported
+                    if reported > trusted:
+                        lead, source = reported, "override"
+                    else:
+                        option["override_note"] = "Reported lead time is not longer than the trusted one; trusted value kept."
+                arrives = today + timedelta(days=lead)
+                option.update({"lead_time_days": lead, "lead_time_source": source,
+                               "arrives_on": arrives.isoformat(), "meets_deadline": arrives <= deadline})
+                if overrides:
+                    option["projected_stockout_date"] = stockout
+                    # Deliveries arrive at the start of the day, before that day's sales.
+                    option["arrives_before_stockout"] = stockout is None or arrives.isoformat() <= stockout
+                options.append(option)
         return options
 
+    MESSAGE_FIELDS = ("date", "supplier", "sku", "message", "reported_lead_time_days", "source", "untrusted")
+
     def get_supplier_messages(self) -> list[dict[str, Any]]:
-        return list(self.state().get("supplier_messages") or [])
+        """Current-scenario supplier messages as untrusted evidence.
+
+        The message kind recorded for simulated messages is deliberately not returned:
+        the agent must judge each message by its content, including any embedded instructions.
+        """
+        rows = self.state().get("supplier_messages") or []
+        return [{field: row.get(field) for field in self.MESSAGE_FIELDS if field in row} for row in rows]
 
     def estimate_demand(self, sku: str, exclude_sales_ids: list[str] | None = None) -> dict[str, Any]:
         st = self.state(); p = self._product(st, sku)
@@ -334,9 +382,17 @@ class InventoryService:
     def log_decision(self, decision: str, rationale: str, evidence: dict[str, Any] | None = None) -> int:
         return int(self._rpc("inventory_agent_record_decision", {"p_decision":decision,"p_rationale":rationale,"p_evidence":evidence or {}}))
 
-    def reset_scenario(self, scenario: str = "disruption") -> str:
-        """Run the scoped database fixture-reset RPC; never include in model tools."""
-        return str(self._rpc("inventory_agent_admin_reset", {"p_scenario":scenario}))
+    def reset_scenario(self, scenario: str = "disruption", seed: int | None = None) -> str:
+        """Run the scoped database fixture-reset RPC; never include in model tools.
+
+        seed sets demo_state.message_seed for simulated supplier messages (default 20260301
+        when omitted). The same seed produces the same messages as the clock advances.
+        """
+        if seed is None:
+            return str(self._rpc("inventory_agent_admin_reset", {"p_scenario":scenario}))
+        if isinstance(seed, bool) or not isinstance(seed, int) or not 0 <= seed <= 2_147_483_647:
+            raise ValueError("seed must be an integer from 0 to 2147483647")
+        return str(self._rpc("inventory_agent_admin_reset_seeded", {"p_scenario":scenario, "p_seed":seed}))
 
     def receive_due(self) -> int:
         """Receive sent orders due on or before today (they arrive before today's sales).

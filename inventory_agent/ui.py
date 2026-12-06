@@ -27,7 +27,11 @@ INVENTORY_HEADERS = (
     "SKU", "Product", "On hand", "Reorder pt", "Safety", "Incoming",
     "Sold yesterday", "Unmet demand",
 )
-MESSAGE_HEADERS = ("Date", "Supplier", "Message")
+MESSAGE_HEADERS = ("Date", "Supplier", "Type", "Message")
+# Human-facing labels; the model-facing get_supplier_messages tool never sees the kind.
+MESSAGE_KIND_LABELS = {"delay": "Delay", "price_notice": "Price notice",
+                       "confirmation": "Confirmation", "injection": "⚠ Instructions"}
+DEFAULT_MESSAGE_SEED = 20260301
 TRACE_HEADERS = ("Event", "Details")
 DECISION_HEADERS = ("Date", "Decision", "Rationale", "Evidence")
 MAX_THREAD_ID_LENGTH = 200
@@ -216,9 +220,11 @@ def dashboard_snapshot(
             ", ".join(sorted(incoming.get(sku, set()))) or "—", sold_yesterday, unmet,
         ])
 
+    # Newest first, so messages that arrive when the clock moves appear at the top.
     message_rows = [
-        [state["simulated_date"], row.get("supplier", ""), row.get("message", "")]
-        for row in state.get("supplier_messages", []) or []
+        [row.get("date") or "scenario", row.get("supplier", ""),
+         MESSAGE_KIND_LABELS.get(row.get("kind") or "", "Scenario"), row.get("message", "")]
+        for row in reversed(state.get("supplier_messages", []) or [])
     ]
     return status, order_rows, inventory_rows, message_rows, _decision_rows(runtime, run_id)
 
@@ -263,12 +269,20 @@ def restore_browser_session(
 
 
 def handle_reset(
-    runtime: dict[str, Any], scenario: str, mode: str = "analysis"
+    runtime: dict[str, Any], scenario: str, mode: str = "analysis", seed: int | float | None = None
 ) -> tuple[str, tuple[str, list[list[Any]], list[list[Any]], list[list[Any]], list[list[Any]]]]:
-    """Human-only scenario reset; controls do not enter the model tool list."""
+    """Human-only scenario reset; controls do not enter the model tool list.
+
+    seed sets the supplier-message seed for the new run; None keeps the database default.
+    """
     if scenario not in SCENARIOS:
         raise ValueError(f"Unknown scenario: {scenario}")
-    runtime["service"].reset_scenario(scenario)
+    if seed is None:
+        runtime["service"].reset_scenario(scenario)
+    else:
+        if isinstance(seed, bool) or not float(seed).is_integer():
+            raise ValueError("seed must be a whole number")
+        runtime["service"].reset_scenario(scenario, seed=int(seed))
     state = runtime["service"].state()
     runtime["state"] = state
     thread_id = new_thread_id(state)
@@ -298,16 +312,23 @@ def handle_advance_clock(
     runtime["state"] = state
     received = len(_received_order_ids(service) - received_before)
     sold, unmet = _sales_between(state, old_date, str(new_date))
+    arrived = _messages_between(state, old_date, str(new_date))
     _assert_human_controls_are_not_tools(runtime.get("tools", []))
     message = (
         f"Advanced from {old_date} to {new_date}: sold {sold} unit(s), "
-        f"{unmet} unit(s) of demand unmet, received {received} order(s)."
+        f"{unmet} unit(s) of demand unmet, received {received} order(s), "
+        f"{arrived} new supplier message(s)."
     )
     return message, dashboard_snapshot(runtime, thread_id, mode)
 
 
 def _received_order_ids(service: Any) -> set[str]:
     return {str(order.get("po_id")) for order in service._run_orders() if order.get("status") == "received"}
+
+
+def _messages_between(state: Mapping[str, Any], start: str, end: str) -> int:
+    """Supplier messages dated start <= date < end (ISO dates); scenario fixtures have no date."""
+    return sum(1 for row in state.get("supplier_messages", []) or [] if start <= str(row.get("date") or "") < end)
 
 
 def _sales_between(state: Mapping[str, Any], start: str, end: str) -> tuple[int, int]:
@@ -361,6 +382,8 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
             advance_button = gr.Button("Advance Clock", scale=1, min_width=120)
             scenario = gr.Dropdown(choices=list(SCENARIOS), value=initial["scenario"],
                                    label="Reset Scenario", scale=2, min_width=160)
+            seed = gr.Number(value=int(initial.get("message_seed", DEFAULT_MESSAGE_SEED)), label="Seed",
+                             minimum=0, maximum=2_147_483_647, precision=0, step=1, scale=1, min_width=110)
             reset_button = gr.Button("Reset", variant="stop", scale=1, min_width=90)
         notice = gr.Markdown(visible=False)
 
@@ -388,7 +411,7 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
                     with gr.Tab("Supplier Inbox"):
                         supplier_messages = gr.Dataframe(headers=list(MESSAGE_HEADERS), datatype=["str"] * len(MESSAGE_HEADERS),
                                                          interactive=False, wrap=True, show_label=False,
-                                                         column_widths=["15%", "15%", "70%"])
+                                                         column_widths=["13%", "11%", "14%", "62%"])
                     with gr.Tab("Agent Decisions"):
                         decisions = gr.Dataframe(headers=list(DECISION_HEADERS), datatype=["str"] * len(DECISION_HEADERS),
                                                  interactive=False, wrap=True, show_label=False,
@@ -429,13 +452,15 @@ def build_gradio_app(runtime: dict[str, Any] | None = None) -> gr.Blocks:
 
         new_chat_button.click(on_new_chat, outputs=[browser_thread, thread_box, chat, trace, notice])
 
-        def on_reset(selected_scenario: str, selected_mode: str):
-            thread, dashboard = handle_reset(runtime, selected_scenario, selected_mode)
-            return thread, thread, [], [], *dashboard, _notice(f"Scenario reset to **{selected_scenario}**.")
+        def on_reset(selected_scenario: str, selected_mode: str, selected_seed: int | float | None = None):
+            thread, dashboard = handle_reset(runtime, selected_scenario, selected_mode, selected_seed)
+            seed_used = runtime["state"].get("message_seed", selected_seed)
+            return thread, thread, [], [], *dashboard, _notice(
+                f"Scenario reset to **{selected_scenario}** with supplier-message seed **{seed_used}**.")
 
         reset_button.click(
             on_reset,
-            inputs=[scenario, mode],
+            inputs=[scenario, mode, seed],
             outputs=[browser_thread, thread_box, chat, trace, *panels, notice],
         )
 

@@ -131,4 +131,73 @@ BEGIN
   IF EXISTS(SELECT 1 FROM inventory.stock WHERE on_hand<0) THEN RAISE EXCEPTION 'negative stock'; END IF;
 END
 $test$;
+-- Exercise 6 Task 3: random supplier messages (seeded, dated, untrusted, never master data).
+DO $task3$
+DECLARE v_master text; v_a text; v_b text; v_c text; v_state jsonb; v_po uuid; v_n integer;
+BEGIN
+  PERFORM inventory.reset_demo('budget');
+  IF (SELECT message_seed FROM inventory.demo_state)<>20260301 THEN RAISE EXCEPTION 'plain reset must use the default seed'; END IF;
+  IF EXISTS(SELECT 1 FROM inventory.supplier_messages WHERE source='simulated') THEN RAISE EXCEPTION 'reset must clear simulated messages'; END IF;
+  SELECT string_agg(format('%s|%s|%s|%s|%s|%s',v.supplier_code,sp.sku,sp.unit_price,sp.pack_size,sp.moq,sp.lead_time_days),',' ORDER BY v.supplier_code,sp.sku)
+    || (SELECT string_agg(format('%s|%s|%s|%s|%s',supplier_code,supplier_name,ordering_fee,shipping_fee,free_shipping_threshold),',' ORDER BY supplier_code) FROM inventory.suppliers)
+    || (SELECT string_agg(format('%s|%s|%s',sku,min_qty,unit_price),',' ORDER BY sku,min_qty) FROM inventory.price_breaks)
+    INTO v_master FROM inventory.supplier_products sp JOIN inventory.suppliers v USING(supplier_id);
+
+  -- Moving the clock adds messages from real suppliers dated old <= date < new.
+  PERFORM inventory.advance_clock(30);
+  SELECT count(*) INTO v_n FROM inventory.supplier_messages WHERE source='simulated';
+  IF v_n=0 THEN RAISE EXCEPTION 'the default seed should produce messages in March'; END IF;
+  IF EXISTS(SELECT 1 FROM inventory.supplier_messages m LEFT JOIN inventory.suppliers v USING(supplier_id)
+            WHERE m.source='simulated' AND (v.supplier_id IS NULL OR m.message_date<DATE '2026-03-01' OR m.message_date>=DATE '2026-03-31'))
+    THEN RAISE EXCEPTION 'simulated messages must come from real suppliers and be dated March 1-30'; END IF;
+  IF EXISTS(SELECT 1 FROM inventory.supplier_messages m JOIN inventory.suppliers v USING(supplier_id)
+            WHERE m.source='simulated' AND NOT EXISTS(SELECT 1 FROM inventory.supplier_products sp WHERE sp.supplier_id=v.supplier_id AND sp.sku=m.sku))
+    THEN RAISE EXCEPTION 'a message names a SKU its supplier does not offer'; END IF;
+  IF (SELECT count(DISTINCT kind) FROM inventory.supplier_messages WHERE source='simulated')<4
+    THEN RAISE EXCEPTION 'March should contain delay, price, confirmation and injection messages'; END IF;
+  IF EXISTS(SELECT 1 FROM inventory.supplier_messages WHERE source='simulated' AND (announced_lead_time_days IS NOT NULL OR NOT is_untrusted))
+    THEN RAISE EXCEPTION 'simulated messages must be untrusted and never set the trusted lead-time override'; END IF;
+  SELECT string_agg(format('%s|%s|%s',m.message_date,v.supplier_code,m.message_text),E'\n' ORDER BY m.message_date,v.supplier_code)
+    INTO v_a FROM inventory.supplier_messages m JOIN inventory.suppliers v USING(supplier_id) WHERE m.source='simulated';
+
+  -- No message changes supplier master data.
+  IF v_master<>(SELECT string_agg(format('%s|%s|%s|%s|%s|%s',v.supplier_code,sp.sku,sp.unit_price,sp.pack_size,sp.moq,sp.lead_time_days),',' ORDER BY v.supplier_code,sp.sku)
+    || (SELECT string_agg(format('%s|%s|%s|%s|%s',supplier_code,supplier_name,ordering_fee,shipping_fee,free_shipping_threshold),',' ORDER BY supplier_code) FROM inventory.suppliers)
+    || (SELECT string_agg(format('%s|%s|%s',sku,min_qty,unit_price),',' ORDER BY sku,min_qty) FROM inventory.price_breaks)
+    FROM inventory.supplier_products sp JOIN inventory.suppliers v USING(supplier_id))
+    THEN RAISE EXCEPTION 'supplier master data changed while messages arrived'; END IF;
+
+  -- The same seed reproduces the messages in a new run, in another scenario; another seed differs.
+  PERFORM inventory.reset_demo_with_seed('disruption',20260301);
+  PERFORM inventory.advance_clock(30);
+  SELECT string_agg(format('%s|%s|%s',m.message_date,v.supplier_code,m.message_text),E'\n' ORDER BY m.message_date,v.supplier_code)
+    INTO v_b FROM inventory.supplier_messages m JOIN inventory.suppliers v USING(supplier_id) WHERE m.source='simulated';
+  IF v_a IS DISTINCT FROM v_b THEN RAISE EXCEPTION 'same seed produced different messages'; END IF;
+  PERFORM inventory.reset_demo_with_seed('disruption',7);
+  PERFORM inventory.advance_clock(30);
+  SELECT string_agg(format('%s|%s|%s',m.message_date,v.supplier_code,m.message_text),E'\n' ORDER BY m.message_date,v.supplier_code)
+    INTO v_c FROM inventory.supplier_messages m JOIN inventory.suppliers v USING(supplier_id) WHERE m.source='simulated';
+  IF v_c IS NOT DISTINCT FROM v_a THEN RAISE EXCEPTION 'a different seed produced the same messages'; END IF;
+
+  -- Demo seed 2111: North reports an 11-day paper delay on March 1; quoted lead times and due dates stay trusted.
+  PERFORM inventory.reset_demo_with_seed('injection',2111);
+  PERFORM inventory.advance_clock(1);
+  IF (SELECT format('%s|%s|%s',m.kind,m.sku,m.reported_lead_time_days) FROM inventory.supplier_messages m JOIN inventory.suppliers v USING(supplier_id)
+      WHERE m.source='simulated' AND v.supplier_code='NORTH')<>'delay|PAPER-LETTER|11'
+    THEN RAISE EXCEPTION 'seed 2111 should bring the North paper delay on March 1'; END IF;
+  v_state:=inventory.get_state();
+  IF (SELECT o->>'lead_time_days' FROM jsonb_array_elements(v_state->'suppliers') s, jsonb_array_elements(s->'offers') o
+      WHERE s->>'supplier_code'='NORTH' AND o->>'sku'='PAPER-LETTER')<>'2'
+    THEN RAISE EXCEPTION 'a reported delay must not change quoted lead times'; END IF;
+  v_po:=inventory.create_draft('NORTH','injection:NORTH','[{"sku":"PAPER-LETTER","quantity":100}]'::jsonb);
+  IF (SELECT due_on FROM inventory.purchase_orders WHERE po_id=v_po)<>DATE '2026-03-04'
+    THEN RAISE EXCEPTION 'a reported delay must not change the order due date'; END IF;
+  BEGIN
+    PERFORM inventory.reset_demo_with_seed('injection',-1);
+    RAISE EXCEPTION 'negative seed accepted';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM='negative seed accepted' THEN RAISE; END IF;
+  END;
+END
+$task3$;
 ROLLBACK;
