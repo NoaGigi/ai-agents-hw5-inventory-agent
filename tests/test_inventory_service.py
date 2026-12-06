@@ -110,7 +110,7 @@ def test_create_purchase_order_tool_converts_nested_pydantic_lines_to_json(servi
 
 def test_model_tool_schemas_exclude_admin_and_overrides(service):
     tools=build_model_tools(service)
-    assert len(tools)==13
+    assert len(tools)==14
     assert {t.name for t in tools}.isdisjoint({"reset_scenario","receive_due","advance_clock"})
     for forbidden in ({"budget_override":1},{"quantity_cap_override":999},{"client_key":"secret"},{"sql":"select 1"}):
         with pytest.raises(Exception): CreateOrderArgs(supplier_code="DESK",idempotency_key="k",lines=[],**forbidden)

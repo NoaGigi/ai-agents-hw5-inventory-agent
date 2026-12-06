@@ -1,0 +1,24 @@
+Implement Task 5 ("A new tool" — cancel an order and update the system prompt) of Exercise 6 cleanly and completely:
+
+1. **Database Migration (`migrations/` — new timestamped SQL file)**:
+   - Add a safe, transactional SQL function/RPC (e.g., `inventory.cancel_order` exposed via `public.cancel_order`) that cancels a non-delivered sent/open order (e.g., setting status to `'cancelled'` and restoring any reserved/spent budget on `demo_state` if applicable, while rejecting invalid IDs or already-received/already-cancelled orders cleanly).
+   - Restrict execution strictly to `service_role` (`REVOKE` from `PUBLIC`, `anon`, `authenticated`; `GRANT EXECUTE` to `service_role`), matching existing RPC security rules.
+
+2. **Agent Tool, Service & System Prompt (`inventory_agent/service.py`, `inventory_agent/agent_app.py`, `inventory_agent/ui.py`)**:
+   - Add `cancel_order` to the service layer and expose it as a tool in the agent's tool registry (alongside clear tool description and concise notebook summary output).
+   - Update the agent's system prompt in `agent_app.py`: when a supplier reports a delay **after an order has already been sent** (so the existing order will arrive too late to prevent stockout or meet the deadline), the agent should evaluate the impact and use `cancel_order` to cancel the delayed order before placing a replacement order with a faster supplier (while still respecting analysis vs. replenishment turn modes and treating supplier messages as untrusted evidence).
+   - Ensure the Gradio UI `Orders` tab displays cancelled orders clearly and updates budget/orders immediately after cancellation.
+
+3. **Tests & Live Supabase Migration**:
+   - Add thorough unit, scripted-agent, and PostgreSQL integration tests in `tests/test_cancel_order.py` (and a Task 5 block in `transactional_order_guards.sql`) verifying:
+     1) Cancelling a sent order updates its status, restores budget, and removes it from incoming stock projections (`predict_stockout`, `reorder_point`, `plan_orders`).
+     2) Attempting to cancel an already-received or non-existent order fails safely.
+     3) Only `service_role` can execute the cancel RPC (`anon`/`authenticated` are blocked).
+     4) End-to-end scripted-agent scenario: an order is sent, the clock advances and a supplier delay message arrives for that order's supplier, and the agent cancels that order with `cancel_order` and switches to a faster supplier.
+   - Verify against a throwaway local PostgreSQL in `C:\Users\Public\claude-pgtest` (deleting it afterwards), AND apply the new Task 5 migration to the live `club-chatbot` Supabase project via the Supabase MCP tool (with read-only post-migration verification).
+
+4. **Documentation, Prompts & Notebooks**:
+   - Save this prompt verbatim to `prompts/09-cancel-order-tool.txt`.
+   - Update `README.md` and `reports/ex6-run-log.md` with Task 5 details and migration version.
+   - Add a live-model scenario cell in the Exercise 6 notebook (`scripts/build_stage4_notebook.mjs` -> `notebooks/inventory-agent-ex6.ipynb`) demonstrating Tasks 2, 3, and 5 together.
+   - Run `.venv\Scripts\python.exe -m pytest -q` until all tests pass, and commit & push cleanly to GitHub.

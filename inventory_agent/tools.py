@@ -69,6 +69,11 @@ class SendArgs(StrictModel):
     po_id: str
 
 
+class CancelArgs(StrictModel):
+    po_id: str = Field(description="Order ID (UUID) from list_inventory existing_orders.")
+    reason: str = Field(min_length=1, max_length=500, description="Why the order is cancelled, naming the evidence (for example the supplier message and date).")
+
+
 class DecisionArgs(StrictModel):
     decision: str
     rationale: str
@@ -76,7 +81,7 @@ class DecisionArgs(StrictModel):
 
 
 def build_model_tools(service: InventoryService) -> list[StructuredTool]:
-    """Returns exactly the 13 model-facing tools; no key, SQL, budget, or cap args."""
+    """Returns exactly the 14 model-facing tools; no key, SQL, budget, or cap args."""
     defs = [
         ("list_inventory", "List active stock and current-run draft/sent/received orders, including existing idempotency keys. Read this before planning or creating orders.", service.list_inventory, EmptyArgs),
         ("get_sales_history", "Read daily historical sales for a SKU, including annotations.", service.get_sales_history, SKU),
@@ -90,6 +95,7 @@ def build_model_tools(service: InventoryService) -> list[StructuredTool]:
         ("plan_orders", "Build an urgency-first, deadline- and budget-aware plan; heuristic, not a claimed global optimum. Sent orders count only from their arrival day; warnings list shortfalls against the deadline.", service.plan_orders, EmptyArgs),
         ("create_purchase_order", "Create a draft through the database's validated SQL pricing, cap, and budget RPC. Draft reserves budget and caps.", service.create_purchase_order, CreateOrderArgs),
         ("send_purchase_order", "Idempotently simulate sending an existing draft purchase order.", service.send_purchase_order, SendArgs),
+        ("cancel_order", "Cancel a current-run draft or sent order that has not been delivered, with a reason. Releases its budget and SKU-cap reservation; the database refuses received, already cancelled, unknown or due-today orders. Its idempotency key cannot be reused, so a replacement must come from a different supplier. Replenishment turns only.", service.cancel_order, CancelArgs),
         ("log_decision", "Append an auditable decision and evidence through the narrow database RPC.", service.log_decision, DecisionArgs),
     ]
     tools=[]

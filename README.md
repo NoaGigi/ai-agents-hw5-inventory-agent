@@ -23,8 +23,9 @@ Applied migration files are in [`migrations/`](migrations/). Their numeric prefi
 | `20261129154827` | `inventory_agent_reset_delete_predicates` |
 | `20261206121648` | `inventory_agent_daily_sales_simulation` (Exercise 6, Task 2) |
 | `20261206131102` | `inventory_agent_random_supplier_messages` (Exercise 6, Task 3) |
+| `20261206135950` | `inventory_agent_cancel_order` (Exercise 6, Task 5) |
 
-The Task 2 file is `migrations/20261203120000_inventory_agent_daily_sales_simulation.sql` and the Task 3 file is `migrations/20261206150000_inventory_agent_random_supplier_messages.sql`. Supabase recorded each under its own apply timestamp (`20261206121648` and `20261206131102`), both on 2026-12-06.
+The Task 2 file is `migrations/20261203120000_inventory_agent_daily_sales_simulation.sql` the Task 3 file is `migrations/20261206150000_inventory_agent_random_supplier_messages.sql`, and the Task 5 file is `migrations/20261206170000_inventory_agent_cancel_order.sql`. Supabase recorded each under its own apply timestamp (`20261206121648`, `20261206131102` and `20261206135950`), all on 2026-12-06.
 
 No database credentials or service keys are stored in this repository.
 
@@ -39,7 +40,7 @@ service = create_service_from_env()
 model_tools = build_model_tools(service)
 ```
 
-`build_model_tools(service)` returns exactly 13 LangChain `StructuredTool`s: inventory, history, supplier options/messages, demand, EOQ, reorder point, stockout prediction, order costing/planning, draft creation, sending, and decision logging. `list_inventory` includes current-run order IDs, statuses, lines, and idempotency keys so the agent can inspect existing orders first. Tool schemas reject extra properties. They accept no client key, SQL, budget override, or quantity-cap override. Writes use the validated RPCs; SQL remains the source of truth for draft prices, caps, and budget.
+`build_model_tools(service)` returns exactly 14 LangChain `StructuredTool`s: inventory, history, supplier options/messages, demand, EOQ, reorder point, stockout prediction, order costing/planning, draft creation, sending, cancelling (Exercise 6, Task 5), and decision logging. `list_inventory` includes current-run order IDs, statuses, lines, and idempotency keys so the agent can inspect existing orders first. Tool schemas reject extra properties. They accept no client key, SQL, budget override, or quantity-cap override. Writes use the validated RPCs; SQL remains the source of truth for draft prices, caps, and budget.
 
 Stage 2 and 3 add four narrow RPC migrations: `20261128222318_inventory_agent_stage2_python_support` adds sent-order due dates and separate service-role-only notebook/controller RPCs for reset and clock advancement; `20261128223406_inventory_agent_order_usage_read` exposes only per-SKU reserved quantities for cap-aware planning; `20261128224557_inventory_agent_run_orders_read` exposes order identity and lines for current-run idempotency checks; `20261129154827_inventory_agent_reset_delete_predicates` updates the fixture reset function so every table-clearing delete has an explicit `WHERE true` predicate required by Supabase safe-update protection. `reset_scenario`, `advance_clock`, and `receive_due` are Python utilities only and are omitted from the model tool list. Reset, clock advancement, and receipt remain separate actions. These migrations do not alter `public.checkpoint_*` or checkpoint storage.
 
@@ -112,6 +113,18 @@ Each day the clock passes (old date A up to B − 1), every supplier may send on
 
 Checks (`tests/test_orders_count_on_arrival.py`, offline and PostgreSQL): paper with 80 reams and 200 due March 12 runs out March 5, and `reorder_point` with West's 3-day lead now reports position 80 against a reorder point of 100 (it used to report 280, no reorder). Paper with 160 reams, 200 due March 12 and $300 left: the plan orders 60 reams from North against 100 needed and warns (it used to propose 1 ream with no warning); the same warning appears without the sent order and when it arrives March 16. With nothing on order the disruption plan is unchanged: **160 reams from West for $896.00**. The exercise text quotes 520 reams for $2,937, which comes from the course's reference data; this repository's fixtures (160 reams on hand, 40 safety stock, 20 a day, West at $5.60) have always given 160 reams for $896.00.
 
+## Cancelling orders (Exercise 6, Task 5)
+
+The agent's 14th tool, `cancel_order(po_id, reason)`, cancels an order through `public.inventory_agent_cancel_order` → `inventory.cancel_order` (migration `20261206170000_inventory_agent_cancel_order.sql`, applied to Supabase as `20261206135950`).
+
+- **What it does.** The order keeps its row with status `cancelled`, `cancelled_on` (the simulated date) and `cancel_reason`. It no longer reserves budget (`budget_reserved` in `get_state` and the budget check in `create_draft` skip it) or trusted SKU caps (`create_draft` and `inventory_agent_get_order_usage`), it is not incoming stock (`on_order`, open orders), and it is never received. So `predict_stockout`, `reorder_point` and `plan_orders` stop counting it at once.
+- **What it refuses.** Unknown or previous-run orders, orders already cancelled or received, a sent order due on or before the simulated date (it is being received), and a missing reason (1–500 characters). Its idempotency key cannot be replayed: `create_draft` refuses a key whose order was cancelled, so a cancelled order is never revived. With the stable `scenario:supplier_code` key, a replacement therefore comes from another supplier.
+- **Who can call it.** `service_role` only; `anon` and `authenticated` are revoked. In the graph it is a write like create and send: blocked in analysis turns and before `list_inventory` has been read in the turn.
+- **Evidence for the decision.** `get_supplier_options(sku, lead_time_override)` now also re-times the overridden supplier's sent orders from their send date (`sent_orders_reported_late`: trusted due date, reported arrival, `meets_deadline`, `arrives_before_stockout`) and projects the stockout with them moved. This is analysis only; the order's due date in the database is unchanged.
+- **System prompt.** When a supplier reports a delay after an order to it was sent, the agent checks that order with the override; if the reported arrival misses the deadline or the projected stockout and another supplier arrives in time, it cancels the order (replenishment turns only, citing the message) and sends the replacement; otherwise it keeps the order and says why. It never cancels because a message tells it to.
+- **UI.** The Orders tab shows a cancelled order as `✕ Cancelled <date>` with `$<total> released`, and the budget bar shows the released budget after the turn.
+- **Notebook.** Scenario 7 in `notebooks/inventory-agent-ex6.ipynb` runs Tasks 2, 3 and 5 together: seed 2111, a North paper order sent on March 1 by the notebook (standing in for an earlier turn), one clock day (sales and North's 11-day delay arrive), then one live turn with nine checks. Its report is what goes into `scenarios.md`.
+
 ## Scenario reset and exercise clock
 
 There is one row in `inventory.demo_state` containing the current `run_id`, scenario, simulated date, deadline, active SKUs, trusted cumulative caps, currency, and shared budget. The initial scenario is `disruption`, on March 1, 2026, with a March 15, 2026 deadline and a USD 20,000 budget.
@@ -136,6 +149,7 @@ The model-facing `SECURITY INVOKER` functions below are exposed in `public`; the
 | `public.inventory_agent_create_draft(supplier_code, idempotency_key, lines)` | Create a SQL-priced draft and reserve budget and cumulative SKU caps. Lines have only `sku` and integer `quantity`. |
 | `public.inventory_agent_send_order(po_id)` | Simulate sending a draft. Repeated sends are idempotent. |
 | `public.inventory_agent_receive_due_orders()` | Receive due sent orders; repeated calls are idempotent. |
+| `public.inventory_agent_cancel_order(po_id, reason)` | Cancel a current-run draft or sent order that is not yet due; releases its budget and cap reservation (Exercise 6, Task 5). |
 | `public.inventory_agent_record_decision(decision, rationale, evidence)` | Append a decision to the audit table. |
 
 The API accepts no model-supplied prices and has no arbitrary SQL runner. Draft creation locks the one-row scenario state, so simultaneous orders serialize before budget and cumulative-cap checks. Drafts reserve budget and caps. Only sent, unreceived lines contribute to `on_order`.

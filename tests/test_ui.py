@@ -231,7 +231,7 @@ def test_reset_and_clock_controls_are_not_bound_to_model_tools():
     service = InventoryService(object())
     tools = build_model_tools(service)
     names = {tool.name for tool in tools}
-    assert len(names) == 13
+    assert len(names) == 14
     assert names.isdisjoint({"reset_scenario", "advance_clock", "receive_due"})
     _assert_human_controls_are_not_tools(tools)
     with pytest.raises(ValueError, match="Human-only controls"):

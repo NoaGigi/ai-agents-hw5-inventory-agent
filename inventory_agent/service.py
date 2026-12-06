@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import uuid
 from datetime import date, timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
 from typing import Any
@@ -111,7 +112,18 @@ class InventoryService:
                 raise ValueError("lead_time_override values must be whole days from 1 to 365")
         today = date.fromisoformat(st["simulated_date"])
         deadline = date.fromisoformat(st["deadline"])
-        stockout = self.predict_stockout(sku).get("stockout_date") if overrides else None
+        stockout = None; affected: list[dict[str, Any]] = []
+        if overrides:
+            # The reported delay applies to that supplier's sent orders too: re-time them for this analysis.
+            stockout = self._project_stockout(sku, overrides).get("stockout_date")
+            for order in self._open_orders():
+                if order.get("supplier_code") not in overrides: continue
+                quantity = sum(int(l["quantity"]) for l in order["lines"] if l["sku"] == sku)
+                if not quantity: continue
+                arrival = self._reported_arrival(order, overrides)
+                affected.append({"po_id": order["po_id"], "quantity": quantity, "trusted_due_on": order["due_on"],
+                                 "reported_arrival": arrival.isoformat(), "meets_deadline": arrival <= deadline,
+                                 "arrives_before_stockout": stockout is None or arrival.isoformat() <= stockout})
         options = []
         for s in st["suppliers"]:
             for o in s["offers"] or []:
@@ -137,6 +149,8 @@ class InventoryService:
                                "arrives_on": arrives.isoformat(), "meets_deadline": arrives <= deadline})
                 if overrides:
                     option["projected_stockout_date"] = stockout
+                    if code in overrides:
+                        option["sent_orders_reported_late"] = list(affected)
                     # Deliveries arrive at the start of the day, before that day's sales.
                     option["arrives_before_stockout"] = stockout is None or arrives.isoformat() <= stockout
                 options.append(option)
@@ -283,11 +297,27 @@ class InventoryService:
                               f"an order placed today with this supplier arrives on {window_end.isoformat()}.")
         return result
 
-    def _receipts(self, sku: str, today: date) -> dict[date, int]:
-        """Sent-order quantities of one SKU by arrival day. A past-due order arrives no earlier than today."""
+    @staticmethod
+    def _reported_arrival(order: dict[str, Any], delays: dict[str, int]) -> date:
+        """Trusted due date, or the later arrival a supplier's reported lead time implies for this order.
+
+        A reported lead time is measured from the day the order was sent (else drafted). It can only
+        make a sent order later, never earlier.
+        """
+        due = date.fromisoformat(order["due_on"])
+        days = delays.get(order.get("supplier_code"))
+        start = order.get("sent_on") or order.get("created_on")
+        if days is None or not start: return due
+        return max(due, date.fromisoformat(str(start)) + timedelta(days=int(days)))
+
+    def _receipts(self, sku: str, today: date, delays: dict[str, int] | None = None) -> dict[date, int]:
+        """Sent-order quantities of one SKU by arrival day. A past-due order arrives no earlier than today.
+
+        delays (supplier_code -> reported lead time) re-times that supplier's sent orders for analysis only.
+        """
         receipts: dict[date, int] = {}
         for o in self._open_orders():
-            due = max(date.fromisoformat(o["due_on"]), today)
+            due = max(self._reported_arrival(o, delays or {}), today)
             for line in o["lines"]:
                 if line["sku"] == sku: receipts[due] = receipts.get(due, 0) + int(line["quantity"])
         return receipts
@@ -340,12 +370,15 @@ class InventoryService:
             raise RuntimeError("Order-usage RPC is required to honor trusted cumulative SKU caps") from exc
 
     def predict_stockout(self, sku: str) -> dict[str, Any]:
+        return self._project_stockout(sku)
+
+    def _project_stockout(self, sku: str, delays: dict[str, int] | None = None) -> dict[str, Any]:
         st = self.state(); p = self._product(st, sku)
         demand = Decimal(self.estimate_demand(sku)["average_daily_demand"])
         if demand == ZERO: return {"sku": sku, "stockout_date": None, "days": None, "inevitable_gap": False, "note": "Zero demand."}
         current = date.fromisoformat(st["simulated_date"]); on_hand = int(p["on_hand"])
         # A sent order already past due (not yet received) arrives no earlier than today.
-        receipts = self._receipts(sku, current)
+        receipts = self._receipts(sku, current, delays)
         # Day convention: the simulated date is "today, not yet sold" (day 0). Each day,
         # deliveries due that day arrive first, then that day's average demand sells.
         # The stockout date is the first day whose demand cannot be fully met: stock
@@ -458,6 +491,19 @@ class InventoryService:
 
     def send_purchase_order(self, po_id: str) -> bool:
         return bool(self._rpc("inventory_agent_send_order", {"p_po_id":po_id}))
+
+    def cancel_order(self, po_id: str, reason: str) -> dict[str, Any]:
+        """Cancel a current-run draft or sent order that has not been delivered (Exercise 6, Task 5).
+
+        The database keeps the row with status 'cancelled' and the reason, releases its budget and
+        SKU-cap reservation, and never receives it. Received, already cancelled, unknown, other-run
+        and due-today orders are refused by the database. Its idempotency key cannot be reused.
+        """
+        try: po = str(uuid.UUID(str(po_id)))
+        except ValueError: raise ValueError("po_id must be an order ID (UUID) from list_inventory") from None
+        reason = str(reason or "").strip()
+        if not 1 <= len(reason) <= 500: raise ValueError("A cancellation reason of 1 to 500 characters is required")
+        return dict(self._rpc("inventory_agent_cancel_order", {"p_po_id": po, "p_reason": reason}) or {})
 
     def log_decision(self, decision: str, rationale: str, evidence: dict[str, Any] | None = None) -> int:
         return int(self._rpc("inventory_agent_record_decision", {"p_decision":decision,"p_rationale":rationale,"p_evidence":evidence or {}}))

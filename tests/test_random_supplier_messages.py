@@ -274,7 +274,7 @@ def test_model_facing_messages_hide_the_kind_but_keep_the_reported_claim():
 
 def test_tool_schema_exposes_the_override_and_no_seed_or_reset():
     tools = {t.name: t for t in build_model_tools(InventoryService(FakeClient(demo_state())))}
-    assert len(tools) == 13
+    assert len(tools) == 14
     assert "lead_time_override" in tools["get_supplier_options"].args
     assert not any("seed" in name or "reset" in name or "clock" in name for name in tools)
     assert all("seed" not in json.dumps(tool.args) for tool in tools.values())

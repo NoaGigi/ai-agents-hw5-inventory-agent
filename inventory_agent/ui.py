@@ -179,11 +179,7 @@ def dashboard_snapshot(
         f"**Simulated Date:** {state['simulated_date']}　|　"
         f"**Budget Left:** ${left:,.2f} / ${DEMO_BUDGET_CAP:,.2f} {currency}"
     )
-    order_rows = [
-        [_short_id(row.get("po_id", "")), row.get("supplier_code", ""), row.get("status", ""),
-         row.get("due_on", ""), f"${Decimal(str(row.get('total', '0'))):,.2f}"]
-        for row in orders
-    ]
+    order_rows = [_order_row(row) for row in orders]
 
     offers_by_sku: dict[str, list[dict[str, Any]]] = {}
     for supplier in state.get("suppliers", []) or []:
@@ -232,6 +228,16 @@ def dashboard_snapshot(
 def _notice(message: str) -> Any:
     """Show the notice line (Gradio 6 needs gr.update, not a plain dict)."""
     return gr.update(value=message, visible=True)
+
+
+def _order_row(row: Mapping[str, Any]) -> list[Any]:
+    """One Orders-tab row. A cancelled order shows when it was cancelled and that its total was released."""
+    total = f"${Decimal(str(row.get('total', '0'))):,.2f}"
+    status = str(row.get("status", ""))
+    if status == "cancelled":
+        status = f"✕ Cancelled {row.get('cancelled_on') or ''}".strip()
+        total = f"{total} released"
+    return [_short_id(row.get("po_id", "")), row.get("supplier_code", ""), status, row.get("due_on", ""), total]
 
 
 def _short_id(value: Any) -> str:

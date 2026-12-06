@@ -200,4 +200,94 @@ BEGIN
   END;
 END
 $task3$;
+
+-- Exercise 6, Task 5: cancelling a sent order releases budget, caps and incoming stock.
+DO $task5$
+DECLARE v_po uuid; v_west uuid; v_state jsonb; v_result jsonb;
+BEGIN
+  PERFORM inventory.reset_demo_with_seed('injection',2111);
+  v_po:=inventory.create_draft('NORTH','injection:NORTH','[{"sku":"PAPER-LETTER","quantity":160}]'::jsonb);
+  PERFORM inventory.send_order(v_po);
+  v_state:=inventory.get_state();
+  IF (v_state->>'budget_reserved')::numeric<>800 THEN RAISE EXCEPTION 'sent order should reserve $800'; END IF;
+  PERFORM inventory.advance_clock(1);  -- March 2: North reports an 11-day paper delay
+  IF NOT EXISTS(SELECT 1 FROM inventory.supplier_messages m JOIN inventory.suppliers v USING(supplier_id)
+                WHERE v.supplier_code='NORTH' AND m.kind='delay' AND m.sku='PAPER-LETTER')
+    THEN RAISE EXCEPTION 'the North delay should arrive after the order was sent'; END IF;
+
+  BEGIN
+    PERFORM inventory.cancel_order(v_po,'   ');
+    RAISE EXCEPTION 'blank reason accepted';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM NOT LIKE 'a cancellation reason%' THEN RAISE; END IF;
+  END;
+  v_result:=inventory.cancel_order(v_po,'North reported an 11-day paper delay on 2026-03-01');
+  IF v_result->>'status'<>'cancelled' OR (v_result->>'released_total')::numeric<>800 OR v_result->>'previous_status'<>'sent'
+    THEN RAISE EXCEPTION 'unexpected cancel result %',v_result; END IF;
+  IF (SELECT format('%s|%s',status,cancelled_on) FROM inventory.purchase_orders WHERE po_id=v_po)<>'cancelled|2026-03-02'
+    THEN RAISE EXCEPTION 'order row not cancelled'; END IF;
+  v_state:=inventory.get_state();
+  IF (v_state->>'budget_reserved')::numeric<>0 THEN RAISE EXCEPTION 'cancel did not release the budget'; END IF;
+  IF (SELECT (p->>'on_order')::int FROM jsonb_array_elements(v_state->'products') p WHERE p->>'sku'='PAPER-LETTER')<>0
+    THEN RAISE EXCEPTION 'a cancelled order is still incoming'; END IF;
+  IF public.inventory_agent_get_open_orders()<>'[]'::jsonb OR public.inventory_agent_get_order_usage()<>'{}'::jsonb
+    THEN RAISE EXCEPTION 'a cancelled order still counts as open or as cap usage'; END IF;
+
+  -- Refusals: cancelled again, key replay, unknown order.
+  BEGIN
+    PERFORM inventory.cancel_order(v_po,'again');
+    RAISE EXCEPTION 'double cancel accepted';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM<>'order is already cancelled' THEN RAISE; END IF;
+  END;
+  BEGIN
+    PERFORM inventory.create_draft('NORTH','injection:NORTH','[{"sku":"PAPER-LETTER","quantity":160}]'::jsonb);
+    RAISE EXCEPTION 'cancelled key replay accepted';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM NOT LIKE '%was cancelled; its key cannot be reused' THEN RAISE; END IF;
+  END;
+  BEGIN
+    PERFORM inventory.cancel_order(gen_random_uuid(),'no such order');
+    RAISE EXCEPTION 'unknown order cancelled';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM<>'order not found for current run' THEN RAISE; END IF;
+  END;
+
+  -- The replacement from West uses the released budget and the full SKU cap again.
+  v_west:=inventory.create_draft('WEST','injection:WEST','[{"sku":"PAPER-LETTER","quantity":1200}]'::jsonb);
+  PERFORM inventory.send_order(v_west);
+  IF (SELECT due_on FROM inventory.purchase_orders WHERE po_id=v_west)<>DATE '2026-03-05' THEN RAISE EXCEPTION 'West due date'; END IF;
+
+  -- Due today, then received: neither can be cancelled.
+  PERFORM inventory.advance_clock(3);  -- March 5: West was due March 5 and is left for receive_due
+  BEGIN
+    PERFORM inventory.cancel_order(v_west,'too late');
+    RAISE EXCEPTION 'due-today order cancelled';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM NOT LIKE 'order is due on or before the simulated date%' THEN RAISE; END IF;
+  END;
+  PERFORM inventory.receive_due_orders();
+  BEGIN
+    PERFORM inventory.cancel_order(v_west,'too late');
+    RAISE EXCEPTION 'received order cancelled';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM<>'order was already received and cannot be cancelled' THEN RAISE; END IF;
+  END;
+
+  -- A previous run's order is not found after a reset.
+  PERFORM inventory.reset_demo('injection');
+  BEGIN
+    PERFORM inventory.cancel_order(v_west,'old run');
+    RAISE EXCEPTION 'previous-run order cancelled';
+  EXCEPTION WHEN raise_exception THEN
+    IF SQLERRM<>'order not found for current run' THEN RAISE; END IF;
+  END;
+
+  IF has_function_privilege('anon','public.inventory_agent_cancel_order(uuid,text)','EXECUTE')
+     OR has_function_privilege('authenticated','public.inventory_agent_cancel_order(uuid,text)','EXECUTE')
+     OR has_function_privilege('anon','inventory.cancel_order(uuid,text)','EXECUTE')
+     OR NOT has_function_privilege('service_role','public.inventory_agent_cancel_order(uuid,text)','EXECUTE')
+    THEN RAISE EXCEPTION 'cancel privileges are wrong'; END IF;
+END
+$task5$;
 ROLLBACK;

@@ -20,7 +20,7 @@ def test_scripted_graph_routes_tools_and_blocks_analysis_write():
     result = run_inline_graph_self_test()
     assert result == {
         "model_calls": 3,
-        "tool_count": 13,
+        "tool_count": 14,
         "tool_results": 2,
         "analysis_write_blocked": True,
         "external_api_calls": 0,

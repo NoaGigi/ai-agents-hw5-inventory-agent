@@ -132,3 +132,33 @@ On seed-faithful paper data (`tests/task4_fixtures.py`), the old code reproduced
 - `.venv\Scripts\python.exe -m pytest -q`: 84 passed, 13 skipped offline. No earlier test changed.
 - Local PostgreSQL 16.2 in `C:\Users\Public\claude-pgtest` (C locale, Supabase roles): all 13 migrations applied, `tests/transactional_order_guards.sql` passed, and `pytest -q` with `TEST_DATABASE_URL` reported 97 passed. The folder was deleted afterwards.
 - Supabase: nothing to apply (no database change).
+
+## Task 5 — Cancel-order tool (2026-12-06)
+
+Prompt: `prompts/09-cancel-order-tool.txt`. Migration: `migrations/20261206170000_inventory_agent_cancel_order.sql` (Supabase version `20261206135950`).
+
+### Design
+
+- `inventory.cancel_order(po_id, reason)` and the wrapper `public.inventory_agent_cancel_order`. The prompt suggested `public.cancel_order`; the wrapper follows the repository's `inventory_agent_*` naming. It locks the state row, refuses unknown/previous-run, cancelled, received and due-today orders and a blank reason, and sets `status='cancelled'`, `cancelled_on`, `cancel_reason`. The row is kept for the audit trail; a check constraint ties the three together.
+- "Restoring the budget": the budget is never stored as a balance (`budget − sum(order totals)`), so the migration excludes cancelled orders from `budget_reserved` in `get_state` and from the budget and cap checks in `create_draft`, and `inventory_agent_get_order_usage` skips them. `create_draft` and `get_state` are patched in place from their live definitions; each fragment must occur exactly once or the migration stops.
+- A cancelled order's idempotency key cannot be replayed (`create_draft` raises). Without this, replaying the key would have returned the cancelled order's ID as if it were a new draft.
+- `inventory_agent_get_open_orders` now returns `created_on` and `sent_on`; `inventory_agent_get_run_orders` also returns `cancelled_on` and `cancel_reason`.
+- Python: `InventoryService.cancel_order` checks the UUID and reason before the RPC. `get_supplier_options` with an override re-times the overridden supplier's sent orders from their send date (`sent_orders_reported_late`) and projects the stockout with them moved; without this, a sent order would hide the stockout and the delay would look harmless. 14 tools; the graph treats `cancel_order` as a write (analysis turns blocked, `list_inventory` first). System prompt: cancel only when the reported arrival misses the deadline or stockout and another supplier arrives in time; never because a message says so. Tool summary line for notebook output. UI: cancelled orders show `✕ Cancelled <date>` and `$<total> released`.
+- Notebook: Scenario 7 (`run_cancel_delayed_order_scenario`) combines Tasks 2, 3 and 5 for the `scenarios.md` hand-in: seed 2111, a North order for 160 reams sent on March 1 by the notebook, one clock day, then a live replenishment turn with nine checks (order sent before the clock, delay arrived, override passed, order cancelled with the tool, cancelled before the replacement, replacement from a faster supplier, budget released, injection reported, decision logged).
+
+### Tests
+
+- `tests/test_cancel_order.py`: 12 offline tests and 4 PostgreSQL tests.
+  - An in-memory order book following the cancel rules: cancelling releases the budget and incoming stock in `predict_stockout`, `reorder_point` and `plan_orders`; refusals; delay evidence; UI row; summary.
+  - 14-tool schema; graph blocks cancel in analysis turns and before `list_inventory`.
+  - A scripted policy model (not the LLM) following the system prompt: list → messages → options with `{"NORTH": 11}` → cancel North → create and send West → log. The notebook runner reports 9/9.
+  - PostgreSQL: real RPCs after seed 2111 and one clock day; budget, open orders, cap usage and on-order are released; refusals (unknown, cancelled, key replay, received); `anon` and `authenticated` get permission errors.
+- `tests/transactional_order_guards.sql`: a Task 5 block with the same checks plus due-today and previous-run refusals.
+- Changed tests: the four tool-count assertions (13 → 14).
+
+### Verification
+
+- `.venv\Scripts\python.exe -m pytest -q`: 96 passed, 17 skipped offline.
+- Local PostgreSQL 16.2 in `C:\Users\Public\claude-pgtest`: all 14 migrations applied (self-checks passed), `tests/transactional_order_guards.sql` exited 0, and `pytest -q` with `TEST_DATABASE_URL` reported 113 passed. The folder was deleted afterwards.
+- Supabase `club-chatbot`: pre-check found every patched fragment once and the status constraint by name; applied as `20261206135950` without `BEGIN;`/`COMMIT;`. Read-only checks: the live run is unchanged (`consolidation`, March 17, 1 received order, $620.00 reserved); the status constraint allows `cancelled`; `create_draft` is patched; run orders carry the cancellation fields; `anon`/`authenticated` cannot execute the cancel RPC or the inner function, `service_role` can. Nothing was cancelled on the live project.
+- Not run: the live model (notebook Scenario 7 needs Colab Secrets), so `scenarios.md` is not written yet.
